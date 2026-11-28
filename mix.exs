@@ -46,7 +46,8 @@ defmodule Bumblebee.MixProject do
       {:bypass, "~> 2.1", only: :test},
       {:ex_doc, "~> 0.28", only: :dev, runtime: false},
       {:nx_signal, "~> 0.4.0"},
-      {:otera, "~> 0.2", optional: true}
+      {:otera, "~> 0.2", optional: true},
+      {:emlx, path: "../emlx/emlx", optional: true, override: true}
     ]
   end
 
