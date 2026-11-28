@@ -95,6 +95,9 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
 
     * `:seed` - the random seed for sampling. Defaults to `0`
 
+    * `:on_frame` - a function called with the number of frames
+      generated so far, after each frame, such as to show progress
+
     * `:compiler` - the compiler for the models, such as `EXLA`
 
   """
@@ -103,6 +106,7 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
       Keyword.validate!(opts, [
         :compiler,
         :code_predictor_strategy,
+        :on_frame,
         max_new_tokens: 2048,
         repetition_penalty: 1.05,
         strategy: {:sampling, top_k: 50, temperature: 0.9},
@@ -166,6 +170,7 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
           {:halt, state}
         else
           inputs = next_inputs(state.inputs, frame, outputs.cache, spec)
+          if opts[:on_frame], do: opts[:on_frame].(index)
           {:cont, %{inputs: inputs, seen: seen, key: key, frames: [frame | state.frames]}}
         end
       end)

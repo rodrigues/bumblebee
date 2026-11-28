@@ -105,8 +105,11 @@ defmodule Bumblebee.Audio.Qwen3TTSTest do
     codes =
       Bumblebee.Audio.TextToSpeechQwen3TTS.generate(talker, code_predictor, text_ids, codec_ids,
         max_new_tokens: 11,
-        strategy: :greedy
+        strategy: :greedy,
+        on_frame: &send(self(), {:frame, &1})
       )
+
+    for frames <- 1..11, do: assert_received({:frame, ^frames})
 
     assert Nx.to_list(codes) == [
              [17, 30, 2, 8],
