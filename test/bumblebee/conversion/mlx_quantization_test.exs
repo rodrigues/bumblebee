@@ -11,6 +11,7 @@ defmodule Bumblebee.Conversion.MLXQuantizationTest do
   @repo_8bit {:hf, "bumblebee-testing/tiny-random-Qwen3ForCausalLM-mlx-8bit"}
   @repo_gemma4_4bit {:hf,
                      "bumblebee-testing/tiny-random-Gemma4ForCausalLM-attention_k_eq_v-true-mlx-4bit"}
+  @repo_qwen3_5 {:hf, "bumblebee-testing/tiny-random-Qwen3_5ForConditionalGeneration-mlx-4bit"}
 
   defp predict(model, params) do
     inputs = %{"input_ids" => Nx.tensor([[10, 20, 30, 40, 50, 60, 70, 80]], backend: @backend)}
@@ -52,7 +53,11 @@ defmodule Bumblebee.Conversion.MLXQuantizationTest do
     )
   end
 
-  for {name, repo} <- [{"4-bit", @repo_4bit}, {"8-bit", @repo_8bit}] do
+  for {name, repo, count} <- [
+        {"4-bit", @repo_4bit, 13},
+        {"8-bit", @repo_8bit, 13},
+        {"Qwen3.5 4-bit", @repo_qwen3_5, 35}
+      ] do
     test "#{name} quantized kernels compute the same products as their dequantized weights" do
       assert {:ok, %{params: params}} =
                Bumblebee.load_model(unquote(Macro.escape(repo)), backend: @backend)
@@ -62,7 +67,7 @@ defmodule Bumblebee.Conversion.MLXQuantizationTest do
             EMLX.Quantization.quantized?(kernel),
             do: {layer, kernel}
 
-      assert length(kernels) == 13
+      assert length(kernels) == unquote(count)
 
       for {layer, kernel} <- kernels do
         # The output head contracts the last axis of its kernel, every other layer the first
@@ -113,6 +118,26 @@ defmodule Bumblebee.Conversion.MLXQuantizationTest do
         [[-2.2282, 0.5446, -0.5337], [-1.5066, 2.1809, 1.7046], [1.1130, -1.1758, -0.5274]]
       ]),
       atol: 1.0e-4
+    )
+  end
+
+  test "Qwen3.5 logits match mlx-lm" do
+    assert {:ok, %{model: model, params: params}} =
+             Bumblebee.load_model(@repo_qwen3_5, backend: @backend)
+
+    assert EMLX.Quantization.quantized?(
+             params.data["decoder.blocks.0.linear_attention.query_key_value"]["kernel"]
+           )
+
+    # Reference values from mlx-lm 0.32.2 in full float32. The tolerance covers
+    # MLX's default TF32 products on GPUs with neural accelerators, such as the
+    # M5, which put these logits 2.2e-3 from them
+    assert_all_close(
+      predict(model, params)[[.., 1..3, 1..3]],
+      Nx.tensor([
+        [[-0.0157, -0.2715, 1.0506], [0.2680, 2.3709, 0.2856], [1.1244, -0.2576, -0.1090]]
+      ]),
+      atol: 5.0e-3
     )
   end
 
