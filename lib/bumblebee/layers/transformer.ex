@@ -287,6 +287,60 @@ defmodule Bumblebee.Layers.Transformer do
   end
 
   @doc """
+  Adds a mixture-of-experts feed-forward block to the network.
+
+  Each token goes through the experts chosen by a router, given as
+  `weights` and `experts`, both `{batch_size, sequence_length, k}`.
+  Every expert is a gated feed-forward network, and the block returns
+  the sum of their outputs multiplied by `weights`.
+
+  ## Options
+
+    * `:name` - the prefix for layer names
+
+    * `:num_experts` - the number of experts
+
+    * `:activation` - the activation used in the gated experts.
+      Defaults to `:silu`
+
+    * `:kernel_initializer` - initializer for kernel weights. Defaults
+      to `:glorot_uniform`
+
+  """
+  def mixture_of_experts(x, weights, experts, intermediate_size, output_size, opts) do
+    opts =
+      Keyword.validate!(opts, [
+        :name,
+        :num_experts,
+        activation: :silu,
+        kernel_initializer: :glorot_uniform
+      ])
+
+    name = opts[:name]
+    num_experts = opts[:num_experts]
+
+    kernel = fn param_name, shape_fun ->
+      Axon.param(param_name, shape_fun, initializer: opts[:kernel_initializer])
+    end
+
+    # Expert kernels are {num_experts, out, in}, as in the checkpoints
+    input_kernel_shape = fn input_shape, _, _ ->
+      {num_experts, intermediate_size, elem(input_shape, tuple_size(input_shape) - 1)}
+    end
+
+    gate = kernel.("gate_kernel", input_kernel_shape)
+    intermediate = kernel.("intermediate_kernel", input_kernel_shape)
+
+    output =
+      kernel.("output_kernel", fn _, _, _ -> {num_experts, output_size, intermediate_size} end)
+
+    Layers.mixture_of_experts(x, weights, experts, gate, intermediate, output,
+      name: join(name, "experts"),
+      activation: opts[:activation]
+    )
+  end
+
+  @doc """
   Adds a multi-head attention block to the network.
 
   When `query`, `key` and `value` are the same, this is self-attention.

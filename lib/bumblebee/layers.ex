@@ -30,6 +30,110 @@ defmodule Bumblebee.Layers do
   end
 
   @doc """
+  Adds a mixture-of-experts layer to the network.
+
+  Each token goes through the experts listed in `experts`, and the
+  layer returns the sum of their outputs multiplied by `weights`.
+  Both are `{batch_size, sequence_length, k}`, as chosen by a router.
+
+  Each expert is a gated feed-forward network, with kernels stacked
+  along the first axis: `gate` and `intermediate` have the shape
+  `{num_experts, intermediate_size, hidden_size}`, and `output` has
+  the shape `{num_experts, hidden_size, intermediate_size}`.
+
+  ## Options
+
+    * `:name` - layer name
+
+    * `:activation` - the activation used in the gated experts.
+      Defaults to `:silu`
+
+  """
+  def mixture_of_experts(x, weights, experts, gate, intermediate, output, opts \\ []) do
+    opts = Keyword.validate!(opts, [:name, activation: :silu])
+
+    Axon.layer(
+      &mixture_of_experts_impl/7,
+      [x, weights, experts, gate, intermediate, output],
+      name: opts[:name],
+      activation: opts[:activation],
+      op_name: :mixture_of_experts
+    )
+  end
+
+  deftransformp mixture_of_experts_impl(
+                  x,
+                  weights,
+                  experts,
+                  gate,
+                  intermediate,
+                  output,
+                  opts \\ []
+                ) do
+    {batch_size, sequence_length, hidden_size} = Nx.shape(x)
+    num_tokens = batch_size * sequence_length
+    num_experts = Nx.axis_size(gate, 0)
+    k = Nx.axis_size(experts, -1)
+
+    x = Nx.reshape(x, {num_tokens, hidden_size})
+    weights = weights |> Nx.reshape({num_tokens, k}) |> Nx.as_type(Nx.type(x))
+    experts = Nx.reshape(experts, {num_tokens, k})
+    activation = activation_fun(opts[:activation])
+
+    # Gathering the chosen experts reads k experts per token, while
+    # computing every expert reads each expert once, so the cheaper one
+    # depends on the number of tokens
+    output =
+      if num_tokens * k <= num_experts do
+        routed_experts(x, weights, experts, gate, intermediate, output, activation)
+      else
+        all_experts(x, weights, experts, gate, intermediate, output, activation)
+      end
+
+    Nx.reshape(output, {batch_size, sequence_length, :auto})
+  end
+
+  defp routed_experts(x, weights, experts, gate, intermediate, output, activation) do
+    {num_tokens, k} = Nx.shape(experts)
+    experts = Nx.reshape(experts, {num_tokens * k})
+    x = x |> Nx.new_axis(1) |> Nx.broadcast({num_tokens, k, Nx.axis_size(x, 1)})
+    x = Nx.reshape(x, {num_tokens * k, :auto})
+
+    project = fn x, kernel -> Nx.dot(x, [1], [0], Nx.take(kernel, experts), [2], [0]) end
+    hidden = Nx.multiply(activation.(project.(x, gate)), project.(x, intermediate))
+
+    hidden
+    |> project.(output)
+    |> Nx.reshape({num_tokens, k, :auto})
+    |> Nx.multiply(Nx.new_axis(weights, -1))
+    |> Nx.sum(axes: [1])
+  end
+
+  defp all_experts(x, weights, experts, gate, intermediate, output, activation) do
+    num_experts = Nx.axis_size(gate, 0)
+
+    # The router weights of every expert, zero for the experts not chosen
+    expert_weights =
+      Nx.equal(Nx.new_axis(experts, -1), Nx.iota({1, 1, num_experts}))
+      |> Nx.multiply(Nx.new_axis(weights, -1))
+      |> Nx.sum(axes: [1])
+
+    project = fn x, kernel -> Nx.dot(x, [1], kernel, [2]) end
+    hidden = Nx.multiply(activation.(project.(x, gate)), project.(x, intermediate))
+
+    hidden
+    |> Nx.transpose(axes: [1, 0, 2])
+    |> Nx.dot([2], [0], output, [2], [0])
+    |> Nx.multiply(expert_weights |> Nx.transpose() |> Nx.new_axis(-1))
+    |> Nx.sum(axes: [0])
+  end
+
+  defp activation_fun(activation) when activation in @unsupported_activations,
+    do: &apply(__MODULE__, activation, [&1, []])
+
+  defp activation_fun(activation), do: &apply(Axon.Activations, activation, [&1])
+
+  @doc """
   Implements the GeLU activation approximated with tanh.
 
   ## References
