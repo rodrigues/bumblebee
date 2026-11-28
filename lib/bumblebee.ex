@@ -249,6 +249,8 @@ defmodule Bumblebee do
     "ViTForImageClassification" => {Bumblebee.Vision.Vit, :for_image_classification},
     "ViTForMaskedImageModeling" => {Bumblebee.Vision.Vit, :for_masked_image_modeling},
     "ViTModel" => {Bumblebee.Vision.Vit, :base},
+    "Qwen3TTSForConditionalGeneration" => {Bumblebee.Audio.Qwen3TTS, :for_speech_generation},
+    "Qwen3TTSTokenizerV2Model" => {Bumblebee.Audio.Qwen3TTSTokenizer, :decoder},
     "WhisperModel" => {Bumblebee.Audio.Whisper, :base},
     "WhisperForConditionalGeneration" => {Bumblebee.Audio.Whisper, :for_conditional_generation},
     # These models are just RoBERTa models, but the config will list them as XLM-RoBERTa
