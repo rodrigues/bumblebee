@@ -200,10 +200,12 @@ defmodule Bumblebee.Audio do
 
   The serving accepts `t:text_to_speech_qwen3_tts_input/0` and returns
   `t:text_to_speech_qwen3_tts_output/0`. A list of inputs is also
-  supported. The input can describe the
-  voice in words with `:instruct`, and set the `:language` of the
-  speech, as a key of the talker's `:codec_language_ids`, such as
-  `"english"`. By default the model chooses the language.
+  supported.
+
+  The input can describe the voice in words with `:instruct`, and set
+  the `:language` of the speech, as a key of the talker's
+  `:codec_language_ids`, such as `"english"`. By default the model
+  chooses the language.
 
   The serving takes the talker, the code predictor and the speech
   tokenizer's decoder. The generation config sets the maximum number

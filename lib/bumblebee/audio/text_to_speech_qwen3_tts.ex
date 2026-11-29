@@ -49,15 +49,15 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
 
     Nx.Serving.new(
       fn batch_key, defn_options ->
+        preallocate = &Shared.maybe_preallocate(&1, preallocate_params, defn_options)
+
         params = %{
-          talker: Shared.maybe_preallocate(talker.params, preallocate_params, defn_options),
-          code_predictor:
-            Shared.maybe_preallocate(code_predictor.params, preallocate_params, defn_options)
+          talker: preallocate.(talker.params),
+          code_predictor: preallocate.(code_predictor.params)
         }
 
-        decoder_params =
-          Shared.maybe_preallocate(decoder.params, preallocate_params, defn_options)
-
+        decoder_params = preallocate.(decoder.params)
+        decode_fun = build_predict(decoder.model, defn_options)
         scope = {:generate, batch_key}
 
         generate_fun =
@@ -75,9 +75,6 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
             [params, inputs]
           end)
 
-        {_, decode_fun} = Axon.build(decoder.model)
-        decode_fun = Nx.Defn.jit(decode_fun, defn_options)
-
         fn inputs ->
           inputs = Shared.maybe_pad(inputs, batch_size)
           %{codes: codes, length: length} = generate_fun.(params, inputs)
@@ -93,25 +90,24 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
     |> Nx.Serving.client_preprocessing(fn input ->
       {inputs, multi?} = Shared.validate_serving_input!(input, &validate_input(&1, spec))
 
-      inputs =
+      batch =
         Nx.with_default_backend(Nx.BinaryBackend, fn ->
           prompts = Enum.map(inputs, &input_prompt(&1, spec, tokenizer))
-          length = prompts |> Enum.map(fn {text_ids, _} -> Nx.axis_size(text_ids, 1) end)
-          padded_length = padded_length(Enum.max(length), sequence_length)
+          lengths = Enum.map(prompts, fn {text_ids, _} -> Nx.axis_size(text_ids, 1) end)
+          padded_length = padded_length(Enum.max(lengths), sequence_length)
+
+          batch_key =
+            if sequence_length do
+              {:sequence_length, padded_length}
+            else
+              :default
+            end
 
           inputs
-          |> Enum.zip(prompts)
-          |> Enum.map(fn {input, prompt} -> padded_inputs(prompt, input.seed, padded_length) end)
+          |> Enum.zip_with(prompts, &padded_inputs(&2, &1.seed, padded_length))
+          |> Nx.Batch.concatenate()
+          |> Nx.Batch.key(batch_key)
         end)
-
-      batch_key =
-        if sequence_length do
-          {:sequence_length, Nx.axis_size(hd(inputs)["text_ids"], 1)}
-        else
-          :default
-        end
-
-      batch = inputs |> Nx.Batch.concatenate() |> Nx.Batch.key(batch_key)
 
       {batch, multi?}
     end)
@@ -121,15 +117,16 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
       waveform
       |> Nx.to_batched(1)
       |> Enum.zip(Nx.to_flat_list(num_samples))
-      |> Enum.map(fn
-        {_waveform, 0} ->
-          %{audio: Nx.broadcast(0.0, {0}), sampling_rate: sampling_rate}
-
-        {waveform, num_samples} ->
-          %{audio: waveform[0][0..(num_samples - 1)], sampling_rate: sampling_rate}
+      |> Enum.map(fn {waveform, num_samples} ->
+        %{audio: waveform[0][0..(num_samples - 1)], sampling_rate: sampling_rate}
       end)
       |> Shared.normalize_output(multi?)
     end)
+  end
+
+  defp build_predict(model, defn_options) do
+    {_, predict} = Axon.build(model)
+    Nx.Defn.jit(predict, defn_options)
   end
 
   defp validate_input(text, spec) when is_binary(text), do: validate_input(%{text: text}, spec)
@@ -207,15 +204,13 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
     waveforms =
       for {num_frames, index} <- Enum.with_index(Nx.to_flat_list(length)) do
         if num_frames > 0 do
-          audio_codes =
-            codes |> Nx.slice_along_axis(index, 1) |> Nx.slice_along_axis(0, num_frames, axis: 1)
-
+          audio_codes = codes[[index..index, 0..(num_frames - 1)]]
           decode_fun.(params, %{"audio_codes" => audio_codes}).waveform
         end
       end
 
     num_samples = Enum.map(waveforms, &if(&1, do: Nx.axis_size(&1, 1), else: 0))
-    max_samples = Enum.max([1 | num_samples])
+    max_samples = Enum.max(num_samples)
 
     waveform =
       waveforms
@@ -244,50 +239,52 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
   padding token to each frame.
   """
   def prompt(%Qwen3TTS{} = spec, input_ids, instruct_ids, language) do
-    none = List.duplicate(-1, spec.num_code_groups)
-    first = fn code -> [code | tl(none)] end
-
+    none = none(spec)
     instruct_rows = Enum.map(instruct_ids || [], &{&1, none})
-    {role, rest} = Enum.split(input_ids, 3)
-    text = Enum.drop(rest, -5)
-    role_rows = Enum.map(role, &{&1, none})
-
-    prefix =
-      case language do
-        nil ->
-          [
-            spec.codec_no_think_token_id,
-            spec.codec_think_bos_token_id,
-            spec.codec_think_eos_token_id
-          ]
-
-        language ->
-          [
-            spec.codec_think_token_id,
-            spec.codec_think_bos_token_id,
-            Map.fetch!(spec.codec_language_ids, language),
-            spec.codec_think_eos_token_id
-          ]
-      end
-
-    pads = List.duplicate(spec.tts_pad_token_id, length(prefix))
-
-    codec_rows =
-      Enum.zip(
-        pads ++ [spec.tts_bos_token_id],
-        Enum.map(prefix ++ [spec.codec_pad_token_id], first)
-      )
+    {role_rows, text} = split_text(input_ids, none)
 
     text_rows =
-      Enum.map(text ++ [spec.tts_eos_token_id], &{&1, first.(spec.codec_pad_token_id)})
+      Enum.map(text ++ [spec.tts_eos_token_id], &{&1, first(spec, spec.codec_pad_token_id)})
 
     rows =
       instruct_rows ++
         role_rows ++
-        codec_rows ++ text_rows ++ [{spec.tts_pad_token_id, first.(spec.codec_bos_token_id)}]
+        codec_rows(spec, language) ++
+        text_rows ++ [{spec.tts_pad_token_id, first(spec, spec.codec_bos_token_id)}]
 
     {text_ids, codec_ids} = Enum.unzip(rows)
     {Nx.tensor([text_ids]), Nx.tensor([codec_ids])}
+  end
+
+  defp none(spec), do: List.duplicate(-1, spec.num_code_groups)
+
+  defp first(spec, code), do: [code | tl(none(spec))]
+
+  # The role's three tokens, and the text without the five tokens that close the turn
+  defp split_text(input_ids, none) do
+    {role, rest} = Enum.split(input_ids, 3)
+    {Enum.map(role, &{&1, none}), Enum.drop(rest, -5)}
+  end
+
+  defp codec_prefix(spec, nil) do
+    [spec.codec_no_think_token_id, spec.codec_think_bos_token_id, spec.codec_think_eos_token_id]
+  end
+
+  defp codec_prefix(spec, language) do
+    [
+      spec.codec_think_token_id,
+      spec.codec_think_bos_token_id,
+      Map.fetch!(spec.codec_language_ids, language),
+      spec.codec_think_eos_token_id
+    ]
+  end
+
+  # The language beside text padding, then the start of text beside codec padding
+  defp codec_rows(spec, language) do
+    codes = Enum.map(codec_prefix(spec, language), &first(spec, &1))
+    pads = List.duplicate(spec.tts_pad_token_id, length(codes))
+
+    Enum.zip(pads, codes) ++ [{spec.tts_bos_token_id, first(spec, spec.codec_pad_token_id)}]
   end
 
   @doc """
