@@ -125,6 +125,7 @@ defmodule Bumblebee.MixProject do
           Bumblebee.Vision.Vit
         ],
         Preprocessors: [
+          Bumblebee.Audio.Qwen3TTSFeaturizer,
           Bumblebee.Audio.WhisperFeaturizer,
           Bumblebee.Text.PreTrainedTokenizer,
           Bumblebee.Vision.BitFeaturizer,

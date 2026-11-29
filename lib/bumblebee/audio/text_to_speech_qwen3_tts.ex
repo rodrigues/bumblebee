@@ -23,11 +23,36 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
         opts \\ []
       )
       when is_struct(talker.spec, Qwen3TTS) do
-    opts = Keyword.validate!(opts, [:compile, defn_options: [], preallocate_params: false])
+    opts =
+      Keyword.validate!(opts, [
+        :compile,
+        :speaker_encoder,
+        :speaker_encoder_featurizer,
+        :encoder,
+        defn_options: [],
+        preallocate_params: false
+      ])
 
     Shared.validate_architecture!(talker.spec, :for_speech_generation)
     Shared.validate_architecture!(code_predictor.spec, :code_predictor)
     Shared.validate_architecture!(decoder.spec, :decoder)
+
+    speaker_encoder = opts[:speaker_encoder]
+    featurizer = opts[:speaker_encoder_featurizer]
+    encoder = opts[:encoder]
+
+    if speaker_encoder do
+      Shared.validate_architecture!(speaker_encoder.spec, :speaker_encoder)
+
+      unless featurizer do
+        raise ArgumentError,
+              "got :speaker_encoder, but no :speaker_encoder_featurizer, which it needs"
+      end
+    end
+
+    if encoder do
+      Shared.validate_architecture!(encoder.spec, :encoder)
+    end
 
     %{spec: spec} = talker
     preallocate_params = opts[:preallocate_params]
@@ -44,8 +69,13 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
     sequence_length = compile[:sequence_length]
 
     tokenizer = Bumblebee.configure(tokenizer, add_special_tokens: false)
+    languages = spec.codec_language_ids |> Map.keys() |> Enum.sort()
     generate_fun = build_generate(talker.model, code_predictor.model, spec, generation_config)
-    batch_keys = Shared.sequence_batch_keys(sequence_length)
+
+    # A cloned voice is generated on its own, outside batches and :compile, because the recording
+    # has its own length
+    clone? = speaker_encoder != nil and compile == nil
+    batch_keys = Shared.sequence_batch_keys(sequence_length) ++ if(clone?, do: [:clone], else: [])
 
     Nx.Serving.new(
       fn batch_key, defn_options ->
@@ -58,29 +88,79 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
 
         decoder_params = preallocate.(decoder.params)
         decode_fun = build_predict(decoder.model, defn_options)
-        scope = {:generate, batch_key}
 
-        generate_fun =
-          Shared.compile_or_jit(generate_fun, scope, defn_options, compile != nil, fn ->
-            {:sequence_length, sequence_length} = batch_key
+        case batch_key do
+          :clone ->
+            generate_fun = Nx.Defn.jit(generate_fun, defn_options)
+            speaker_predict = build_predict(speaker_encoder.model, defn_options)
+            speaker_params = preallocate.(speaker_encoder.params)
+            encode = encoder && build_predict(encoder.model, defn_options)
+            encoder_params = encoder && preallocate.(encoder.params)
 
-            inputs = %{
-              "text_ids" => Nx.template({batch_size, sequence_length}, :s64),
-              "codec_ids" =>
-                Nx.template({batch_size, sequence_length, spec.num_code_groups}, :s64),
-              "attention_mask" => Nx.template({batch_size, sequence_length}, :s32),
-              "seed" => Nx.template({batch_size}, :s64)
-            }
+            fn inputs ->
+              inputs = Nx.Defn.jit_apply(&Function.identity/1, [inputs])
 
-            [params, inputs]
-          end)
+              features =
+                Bumblebee.apply_featurizer(featurizer, inputs["audio"][0],
+                  defn_options: defn_options
+                )
 
-        fn inputs ->
-          inputs = Shared.maybe_pad(inputs, batch_size)
-          %{codes: codes, length: length} = generate_fun.(params, inputs)
+              %{speaker_embedding: speaker_embedding} = speaker_predict.(speaker_params, features)
 
-          decode(decode_fun, decoder_params, codes, length)
-          |> Shared.serving_post_computation()
+              ref_codes =
+                if inputs["ref_ids"] do
+                  %{audio_codes: audio_codes} =
+                    encode.(encoder_params, %{"waveform" => inputs["audio"]})
+
+                  audio_codes[0]
+                end
+
+              input_ids = Nx.to_flat_list(inputs["input_ids"])
+              language_index = Nx.to_number(inputs["language"][0])
+              language = if language_index >= 0, do: Enum.at(languages, language_index)
+
+              reference_opts =
+                if ref_codes,
+                  do: [reference: {Nx.to_flat_list(inputs["ref_ids"]), ref_codes}],
+                  else: []
+
+              prompt =
+                clone_prompt(spec, input_ids, language, speaker_embedding[0], reference_opts)
+
+              seed = Nx.to_number(inputs["seed"][0])
+
+              %{codes: codes, length: length} =
+                generate_fun.(params, batch_inputs([prompt], [seed]))
+
+              decode_clone(decode_fun, decoder_params, codes, length, ref_codes)
+              |> Shared.serving_post_computation()
+            end
+
+          batch_key ->
+            scope = {:generate, batch_key}
+
+            generate_fun =
+              Shared.compile_or_jit(generate_fun, scope, defn_options, compile != nil, fn ->
+                {:sequence_length, sequence_length} = batch_key
+
+                inputs = %{
+                  "text_ids" => Nx.template({batch_size, sequence_length}, :s64),
+                  "codec_ids" =>
+                    Nx.template({batch_size, sequence_length, spec.num_code_groups}, :s64),
+                  "attention_mask" => Nx.template({batch_size, sequence_length}, :s32),
+                  "seed" => Nx.template({batch_size}, :s64)
+                }
+
+                [params, inputs]
+              end)
+
+            fn inputs ->
+              inputs = Shared.maybe_pad(inputs, batch_size)
+              %{codes: codes, length: length} = generate_fun.(params, inputs)
+
+              decode(decode_fun, decoder_params, codes, length)
+              |> Shared.serving_post_computation()
+            end
         end
       end,
       defn_options
@@ -88,25 +168,48 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
     |> Nx.Serving.batch_size(batch_size)
     |> Nx.Serving.process_options(batch_keys: batch_keys)
     |> Nx.Serving.client_preprocessing(fn input ->
-      {inputs, multi?} = Shared.validate_serving_input!(input, &validate_input(&1, spec))
+      {inputs, multi?} =
+        Shared.validate_serving_input!(
+          input,
+          &validate_input(&1, spec, speaker_encoder != nil, encoder != nil)
+        )
 
       batch =
         Nx.with_default_backend(Nx.BinaryBackend, fn ->
-          prompts = Enum.map(inputs, &input_prompt(&1, spec, tokenizer))
-          lengths = Enum.map(prompts, &Nx.axis_size(&1.inputs["text_ids"], 1))
-          padded_length = padded_length(Enum.max(lengths), sequence_length)
-          seeds = Enum.map(inputs, & &1.seed)
+          case inputs do
+            [%{reference: reference} = input] when reference != nil and not multi? ->
+              unless clone? do
+                raise ArgumentError, "cloning from :reference does not work with :compile"
+              end
 
-          batch_key =
-            if sequence_length do
-              {:sequence_length, padded_length}
-            else
-              :default
-            end
+              input
+              |> clone_inputs(languages, tokenizer)
+              |> List.wrap()
+              |> Nx.Batch.concatenate()
+              |> Nx.Batch.key(:clone)
 
-          [batch_inputs(prompts, seeds, padded_length)]
-          |> Nx.Batch.concatenate()
-          |> Nx.Batch.key(batch_key)
+            inputs ->
+              if Enum.any?(inputs, & &1.reference) do
+                raise ArgumentError,
+                      "cloning from :reference takes a single input, not a list"
+              end
+
+              prompts = Enum.map(inputs, &input_prompt(&1, spec, tokenizer))
+              lengths = Enum.map(prompts, &Nx.axis_size(&1.inputs["text_ids"], 1))
+              padded_length = padded_length(Enum.max(lengths), sequence_length)
+              seeds = Enum.map(inputs, & &1.seed)
+
+              batch_key =
+                if sequence_length do
+                  {:sequence_length, padded_length}
+                else
+                  :default
+                end
+
+              [batch_inputs(prompts, seeds, padded_length)]
+              |> Nx.Batch.concatenate()
+              |> Nx.Batch.key(batch_key)
+          end
         end)
 
       {batch, multi?}
@@ -129,20 +232,74 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
     Nx.Defn.jit(predict, defn_options)
   end
 
-  defp validate_input(text, spec) when is_binary(text), do: validate_input(%{text: text}, spec)
+  defp clone_inputs(input, languages, tokenizer) do
+    %{text: text, language: language, reference: %{audio: audio, text: transcript}} = input
 
-  defp validate_input(%{text: text} = input, spec) when is_binary(text) do
+    input_ids =
+      token_ids(tokenizer, "<|im_start|>assistant\n#{text}<|im_end|>\n<|im_start|>assistant\n")
+
+    language_index = if language, do: Enum.find_index(languages, &(&1 == language))
+
+    inputs = %{
+      "input_ids" => Nx.tensor([input_ids]),
+      "language" => Nx.tensor([language_index || -1]),
+      "audio" => Nx.new_axis(audio, 0),
+      "seed" => Nx.tensor([input.seed], type: :s64)
+    }
+
+    if transcript do
+      ref_ids = token_ids(tokenizer, "<|im_start|>assistant\n#{transcript}<|im_end|>\n")
+      Map.put(inputs, "ref_ids", Nx.tensor([ref_ids]))
+    else
+      inputs
+    end
+  end
+
+  # As qwen-tts does, a full clone is decoded after the recording's own codes, and the part of
+  # the waveform that the recording's codes take is cut off
+  defp decode_clone(decode_fun, params, codes, length, nil) do
+    decode(decode_fun, params, codes, length)
+  end
+
+  defp decode_clone(decode_fun, params, codes, length, ref_codes) do
+    num_frames = Nx.to_number(length[0])
+    all_codes = Nx.concatenate([ref_codes, codes[0][0..(num_frames - 1)]])
+    %{waveform: waveform} = decode_fun.(params, %{"audio_codes" => Nx.new_axis(all_codes, 0)})
+    num_ref_frames = Nx.axis_size(ref_codes, 0)
+    num_samples = Nx.axis_size(waveform, 1)
+    cut = div(num_ref_frames * num_samples, num_ref_frames + num_frames)
+    {waveform[[.., cut..-1//1]], Nx.tensor([num_samples - cut])}
+  end
+
+  defp validate_input(text, spec, clone?, full_clone?) when is_binary(text) do
+    validate_input(%{text: text}, spec, clone?, full_clone?)
+  end
+
+  defp validate_input(%{text: text} = input, spec, clone?, full_clone?) when is_binary(text) do
     language = input[:language]
     languages = Map.keys(spec.codec_language_ids)
 
-    if language == nil or language in languages do
+    with :ok <- validate_language(language, languages),
+         {:ok, reference} <- validate_reference(input, clone?, full_clone?) do
       {:ok,
        %{
          text: text,
          instruct: input[:instruct],
          language: language,
+         reference: reference,
          seed: input[:seed] || :erlang.system_time()
        }}
+    end
+  end
+
+  defp validate_input(input, _spec, _clone?, _full_clone?) do
+    got = inspect(input)
+    {:error, "expected a string or a map with :text, got: #{got}"}
+  end
+
+  defp validate_language(language, languages) do
+    if language == nil or language in languages do
+      :ok
     else
       expected = inspect(languages)
       got = inspect(language)
@@ -150,9 +307,41 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
     end
   end
 
-  defp validate_input(input, _spec) do
-    got = inspect(input)
-    {:error, "expected a string or a map with :text, got: #{got}"}
+  defp validate_reference(input, clone?, full_clone?) do
+    reference = input[:reference]
+
+    cond do
+      reference == nil ->
+        {:ok, nil}
+
+      input[:instruct] != nil ->
+        {:error, "a voice is either cloned from :reference or described by :instruct, not both"}
+
+      not clone? ->
+        {:error, "cloning from :reference needs the serving's :speaker_encoder option"}
+
+      true ->
+        parse_reference(reference, full_clone?)
+    end
+  end
+
+  defp parse_reference(reference, full_clone?) do
+    case reference do
+      %{audio: %Nx.Tensor{shape: {_}} = audio} ->
+        transcript = reference[:text]
+
+        if transcript != nil and not full_clone? do
+          {:error, "cloning from a :reference with :text needs the serving's :encoder option"}
+        else
+          {:ok, %{audio: Nx.backend_copy(audio, Nx.BinaryBackend), text: transcript}}
+        end
+
+      reference ->
+        got = inspect(reference)
+
+        {:error,
+         "expected :reference to be a map with a 1-dimensional :audio tensor, got: #{got}"}
+    end
   end
 
   defp input_prompt(input, spec, tokenizer) do

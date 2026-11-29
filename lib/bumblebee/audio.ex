@@ -191,6 +191,7 @@ defmodule Bumblebee.Audio do
               :text => String.t(),
               optional(:instruct) => String.t() | nil,
               optional(:language) => String.t() | nil,
+              optional(:reference) => %{:audio => Nx.Tensor.t(), optional(:text) => String.t()},
               optional(:seed) => integer() | nil
             }
   @type text_to_speech_qwen3_tts_output :: %{audio: Nx.Tensor.t(), sampling_rate: pos_integer()}
@@ -212,6 +213,15 @@ defmodule Bumblebee.Audio do
   of frames, each 80 ms of audio, the strategy for every code, and the
   repetition penalty for the first code of each frame.
 
+  With the checkpoints that clone voices, such as
+  `Qwen/Qwen3-TTS-12Hz-1.7B-Base`, the input can instead clone the voice
+  of a `:reference` recording, given as a 1-dimensional tensor at the
+  featurizer's sampling rate. From the recording alone, its speaker
+  embedding carries the voice. With the recording's transcript as
+  `:text`, generation also continues the recording's audio codes, which
+  clones the voice more closely. An input with a `:reference` must be
+  given on its own, not in a list, and does not work with `:compile`.
+
   ## Options
 
     * `:compile` - compiles all computations for predefined input shapes
@@ -231,6 +241,15 @@ defmodule Bumblebee.Audio do
       It is advised to set this option in production and also configure
       a defn compiler using `:defn_options` to maximally reduce inference
       time.
+
+    * `:speaker_encoder` - the speaker encoder, for cloning a voice
+      from a `:reference`
+
+    * `:speaker_encoder_featurizer` - the featurizer for the speaker
+      encoder, required with `:speaker_encoder`
+
+    * `:encoder` - the speech tokenizer's encoder, for cloning a voice
+      from a `:reference` with its `:text`
 
     * `:defn_options` - the options for JIT compilation. Defaults to `[]`
 
@@ -270,6 +289,45 @@ defmodule Bumblebee.Audio do
         language: "english"
       })
       #=> %{audio: #Nx.Tensor<f32[76800]>, sampling_rate: 24000}
+
+  And cloning a voice:
+
+      repository_id = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+
+      {:ok, talker} = Bumblebee.load_model({:hf, repository_id})
+      {:ok, code_predictor} = Bumblebee.load_model({:hf, repository_id}, architecture: :code_predictor)
+      {:ok, speaker_encoder} = Bumblebee.load_model({:hf, repository_id}, architecture: :speaker_encoder)
+      {:ok, decoder} = Bumblebee.load_model({:hf, repository_id, subdir: "speech_tokenizer"})
+
+      {:ok, encoder} =
+        Bumblebee.load_model({:hf, repository_id, subdir: "speech_tokenizer"}, architecture: :encoder)
+
+      {:ok, generation_config} = Bumblebee.load_generation_config({:hf, repository_id})
+      {:ok, tokenizer} = Bumblebee.load_tokenizer({:hf, "Qwen/Qwen3-0.6B"})
+      featurizer = Bumblebee.configure(Bumblebee.Audio.Qwen3TTSFeaturizer)
+
+      serving =
+        Bumblebee.Audio.text_to_speech_qwen3_tts(
+          talker,
+          code_predictor,
+          decoder,
+          tokenizer,
+          generation_config,
+          speaker_encoder: speaker_encoder,
+          speaker_encoder_featurizer: featurizer,
+          encoder: encoder,
+          defn_options: [compiler: EXLA]
+        )
+
+      # A mono recording at 24 kHz
+      recording = Nx.from_binary(File.read!("recording.f32"), :f32)
+
+      Nx.Serving.run(serving, %{
+        text: "I wasn't on the flatboard before the truck roared off.",
+        reference: %{audio: recording, text: "The recording's transcript."},
+        language: "english"
+      })
+      #=> %{audio: #Nx.Tensor<f32[...]>, sampling_rate: 24000}
 
   """
   @spec text_to_speech_qwen3_tts(
