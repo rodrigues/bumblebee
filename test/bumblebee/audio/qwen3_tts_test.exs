@@ -102,16 +102,45 @@ defmodule Bumblebee.Audio.Qwen3TTSTest do
         "portuguese"
       )
 
-    codes =
-      Bumblebee.Audio.TextToSpeechQwen3TTS.generate(talker, code_predictor, text_ids, codec_ids,
+    {:ok, generation_config} = Bumblebee.load_generation_config(@repo)
+
+    generation_config =
+      Bumblebee.configure(generation_config,
         max_new_tokens: 11,
-        strategy: :greedy,
-        on_frame: &send(self(), {:frame, &1})
+        strategy: %{type: :greedy_search}
       )
 
-    for frames <- 1..11, do: assert_received({:frame, ^frames})
+    generate =
+      Bumblebee.Audio.TextToSpeechQwen3TTS.build_generate(
+        talker.model,
+        code_predictor.model,
+        talker.spec,
+        generation_config
+      )
 
-    assert Nx.to_list(codes) == [
+    pid = self()
+    on_frame = fn {_ignored, data} -> send(pid, {:frame, data.length}) end
+    generate = Nx.Defn.jit(generate, hooks: %{frame: on_frame})
+
+    params = %{talker: talker.params, code_predictor: code_predictor.params}
+
+    inputs = %{
+      "text_ids" => text_ids,
+      "codec_ids" => codec_ids,
+      "attention_mask" => Nx.broadcast(1, text_ids),
+      "seed" => Nx.tensor([0], type: :s64)
+    }
+
+    %{codes: codes, length: length} = generate.(params, inputs)
+
+    for frames <- 1..11 do
+      assert_received {:frame, length}
+      assert Nx.to_flat_list(length) == [frames]
+    end
+
+    assert Nx.to_flat_list(length) == [11]
+
+    assert Nx.to_list(codes[0]) == [
              [17, 30, 2, 8],
              [17, 4, 12, 29],
              [17, 30, 8, 15],

@@ -199,19 +199,36 @@ defmodule Bumblebee.Audio do
   Builds serving for text-to-speech generation with Qwen3-TTS models.
 
   The serving accepts `t:text_to_speech_qwen3_tts_input/0` and returns
-  `t:text_to_speech_qwen3_tts_output/0`. The input can describe the
+  `t:text_to_speech_qwen3_tts_output/0`. A list of inputs is also
+  supported. The input can describe the
   voice in words with `:instruct`, and set the `:language` of the
   speech, as a key of the talker's `:codec_language_ids`, such as
   `"english"`. By default the model chooses the language.
 
   The serving takes the talker, the code predictor and the speech
-  tokenizer's decoder, and the generation config sets the strategy and
-  the maximum number of frames, each 80 ms of audio.
-
-  This serving always accepts a single input. To generate multiple
-  inputs concurrently use `Nx.Serving.batched_run/2`.
+  tokenizer's decoder. The generation config sets the maximum number
+  of frames, each 80 ms of audio, the strategy for every code, and the
+  repetition penalty for the first code of each frame.
 
   ## Options
+
+    * `:compile` - compiles all computations for predefined input shapes
+      during serving initialization. Should be a keyword list with the
+      following keys:
+
+        * `:batch_size` - the maximum batch size of the input. Inputs
+          are optionally padded to always match this batch size
+
+        * `:sequence_length` - the maximum length of the prompt, which
+          holds the text, and the instruction if given. Prompts are
+          always padded to match that length. A list can be given, in
+          which case the serving compiles a separate computation for
+          each length and then inputs are matched to the smallest
+          bounding length
+
+      It is advised to set this option in production and also configure
+      a defn compiler using `:defn_options` to maximally reduce inference
+      time.
 
     * `:defn_options` - the options for JIT compilation. Defaults to `[]`
 

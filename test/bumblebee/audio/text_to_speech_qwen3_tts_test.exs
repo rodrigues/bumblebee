@@ -49,6 +49,27 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTSTest do
       Nx.Serving.run(serving, %{text: "Hello.", language: "klingon"})
     end
 
+    # A batch, padded on the left to the longest prompt, as with :compile
+
+    short = "Hi."
+    long = %{text: "A much longer sentence to speak.", language: "english"}
+
+    [short_result, long_result] = Nx.Serving.run(serving, [short, long])
+    assert_all_close(short_result.audio, Nx.Serving.run(serving, short).audio)
+    assert_all_close(long_result.audio, Nx.Serving.run(serving, long).audio)
+
+    compiled_serving =
+      Bumblebee.Audio.text_to_speech_qwen3_tts(
+        talker,
+        code_predictor,
+        decoder,
+        tokenizer,
+        generation_config,
+        compile: [batch_size: 2, sequence_length: 64]
+      )
+
+    assert_all_close(Nx.Serving.run(compiled_serving, short).audio, short_result.audio)
+
     # With sampling
 
     generation_config =
