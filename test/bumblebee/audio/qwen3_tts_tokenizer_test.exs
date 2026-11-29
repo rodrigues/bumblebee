@@ -55,4 +55,44 @@ defmodule Bumblebee.Audio.Qwen3TTSTokenizerTest do
       ])
     )
   end
+
+  test ":encoder" do
+    assert {:ok, %{model: model, params: params, spec: spec}} =
+             Bumblebee.load_model(
+               {:hf, "bumblebee-testing/tiny-random-Qwen3TTSTokenizerV2Model"},
+               architecture: :encoder
+             )
+
+    assert %Bumblebee.Audio.Qwen3TTSTokenizer{
+             architecture: :encoder,
+             encoder_downsampling_ratios: [2, 2, 3],
+             encoder_downsample_kernel_size: 4
+           } = spec
+
+    # 221 samples, not a whole number of frames, and 19 positions for the transformer
+    n = Nx.iota({1, 221}, type: :f32)
+
+    waveform =
+      Nx.add(
+        Nx.multiply(0.5, Nx.sin(Nx.multiply(n, 0.37))),
+        Nx.multiply(0.1, Nx.sin(Nx.multiply(n, 2.9)))
+      )
+
+    outputs = Axon.predict(model, params, %{"waveform" => waveform})
+
+    assert Nx.to_list(outputs.audio_codes) == [
+             [
+               [31, 24, 15, 14],
+               [31, 6, 29, 14],
+               [31, 6, 13, 24],
+               [31, 28, 10, 24],
+               [31, 6, 15, 7],
+               [31, 28, 10, 24],
+               [31, 6, 29, 14],
+               [31, 6, 18, 24],
+               [31, 13, 29, 24],
+               [31, 28, 29, 24]
+             ]
+           ]
+  end
 end
