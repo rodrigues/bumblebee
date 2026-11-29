@@ -97,6 +97,13 @@ defmodule Bumblebee.Text.GenerationConfig do
       default: nil,
       doc: "when set, n-grams of the given length can occur only once in the generated sequence"
     ],
+    repetition_penalty: [
+      default: nil,
+      doc: """
+      when set, the logits of tokens already in the sequence are divided by this value when positive,
+      or multiplied by it when negative, so values above 1.0 discourage repetition
+      """
+    ],
     temperature: [
       default: nil,
       doc: """
@@ -301,6 +308,7 @@ defmodule Bumblebee.Text.GenerationConfig do
           forced_token_ids: {"forced_decoder_ids", list(tuple([number(), number()]))},
           suppressed_token_ids: {"suppress_tokens", list(number())},
           no_repeat_ngram_length: {"no_repeat_ngram_size", number()},
+          repetition_penalty: {"repetition_penalty", optional(number())},
           temperature: {"temperature", number()}
         )
 

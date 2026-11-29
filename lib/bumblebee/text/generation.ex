@@ -354,11 +354,15 @@ defmodule Bumblebee.Text.Generation do
     |> Map.replace!("cache", cache)
   end
 
-  defp get_logits_processor(min_length_fun, config, logits_processors) do
+  @doc false
+  def get_logits_processor(min_length_fun, config, logits_processors) do
     import Bumblebee.Text.Generation.LogitsProcessing
 
     processors =
       [
+        if config.repetition_penalty && config.repetition_penalty != 1.0 do
+          &repetition_penalty_processor(&1, &2, penalty: config.repetition_penalty)
+        end,
         if config.no_repeat_ngram_length && config.no_repeat_ngram_length > 0 do
           &no_repeat_ngram_processor(&1, &2, ngram_length: config.no_repeat_ngram_length)
         end,

@@ -125,6 +125,22 @@ defmodule Bumblebee.Text.Generation.LogitsProcessing do
     Enum.reduce(token_ids, logits, &ignore_token_id(&2, &1))
   end
 
+  defn repetition_penalty_processor(logits, context, opts \\ []) do
+    opts = keyword!(opts, [:penalty])
+    penalty = opts[:penalty]
+
+    max_length = Nx.axis_size(context.sequence, 0)
+    present = Nx.iota({max_length}) < context.length
+
+    seen =
+      Nx.broadcast(0, Nx.shape(logits))
+      |> Nx.indexed_add(Nx.new_axis(context.sequence, -1), present)
+      |> Nx.greater(0)
+
+    penalized = Nx.select(logits < 0, logits * penalty, logits / penalty)
+    Nx.select(seen, penalized, logits)
+  end
+
   defn temperature_processor(logits, _context, opts \\ []) do
     opts = keyword!(opts, [:temperature])
     temperature = opts[:temperature]

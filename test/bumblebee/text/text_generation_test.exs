@@ -44,6 +44,20 @@ defmodule Bumblebee.Text.TextGenerationTest do
              Nx.Serving.run(serving, "I was going")
   end
 
+  test "with :repetition_penalty" do
+    {:ok, model_info} = Bumblebee.load_model({:hf, "openai-community/gpt2"})
+    {:ok, tokenizer} = Bumblebee.load_tokenizer({:hf, "openai-community/gpt2"})
+    {:ok, generation_config} = Bumblebee.load_generation_config({:hf, "openai-community/gpt2"})
+
+    generation_config =
+      Bumblebee.configure(generation_config, max_new_tokens: 12, repetition_penalty: 1.5)
+
+    serving = Bumblebee.Text.generation(model_info, tokenizer, generation_config)
+
+    assert %{results: [%{text: " to say, 'Well I'm not sure what you're"}]} =
+             Nx.Serving.run(serving, "I was going")
+  end
+
   test "sampling" do
     {:ok, model_info} = Bumblebee.load_model({:hf, "openai-community/gpt2"})
     {:ok, tokenizer} = Bumblebee.load_tokenizer({:hf, "openai-community/gpt2"})

@@ -178,6 +178,30 @@ defmodule Bumblebee.Text.Generation.LogitsProcessingTest do
     end
   end
 
+  describe "repetition_penalty_processor/3" do
+    test "penalizes tokens already in the sequence once" do
+      logits = Nx.tensor([1.0, -2.0, 3.0, 4.0])
+
+      context = context([2, 1, 2, 0])
+
+      assert_equal(
+        LogitsProcessing.repetition_penalty_processor(logits, context, penalty: 2.0),
+        Nx.tensor([1.0, -4.0, 1.5, 4.0])
+      )
+    end
+
+    test "ignores positions after the current length" do
+      logits = Nx.tensor([1.0, 2.0, 3.0, 4.0])
+
+      context = %{sequence: Nx.tensor([1, 3]), length: 1, input_length: 1}
+
+      assert_equal(
+        LogitsProcessing.repetition_penalty_processor(logits, context, penalty: 2.0),
+        Nx.tensor([1.0, 1.0, 3.0, 4.0])
+      )
+    end
+  end
+
   describe "temperature_processor/3" do
     test "scales the logits" do
       logits = Nx.tensor([1.0, 2.0, 3.0, 4.0])
