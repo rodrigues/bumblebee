@@ -74,6 +74,8 @@ defmodule Bumblebee.MixProject do
           Bumblebee.Diffusion.StableDiffusionControlNet
         ],
         Models: [
+          Bumblebee.Audio.Qwen3TTS,
+          Bumblebee.Audio.Qwen3TTSTokenizer,
           Bumblebee.Audio.Whisper,
           Bumblebee.Diffusion.ControlNet,
           Bumblebee.Diffusion.StableDiffusion.SafetyChecker,

@@ -184,4 +184,90 @@ defmodule Bumblebee.Audio do
                 opts \\ []
               ),
               to: Bumblebee.Audio.SpeechToTextWhisper
+
+  @type text_to_speech_qwen3_tts_input ::
+          String.t()
+          | %{
+              :text => String.t(),
+              optional(:instruct) => String.t() | nil,
+              optional(:language) => String.t() | nil,
+              optional(:seed) => integer() | nil
+            }
+  @type text_to_speech_qwen3_tts_output :: %{audio: Nx.Tensor.t(), sampling_rate: pos_integer()}
+
+  @doc """
+  Builds serving for text-to-speech generation with Qwen3-TTS models.
+
+  The serving accepts `t:text_to_speech_qwen3_tts_input/0` and returns
+  `t:text_to_speech_qwen3_tts_output/0`. The input can describe the
+  voice in words with `:instruct`, and set the `:language` of the
+  speech, as a key of the talker's `:codec_language_ids`, such as
+  `"english"`. By default the model chooses the language.
+
+  The serving takes the talker, the code predictor and the speech
+  tokenizer's decoder, and the generation config sets the strategy and
+  the maximum number of frames, each 80 ms of audio.
+
+  This serving always accepts a single input. To generate multiple
+  inputs concurrently use `Nx.Serving.batched_run/2`.
+
+  ## Options
+
+    * `:defn_options` - the options for JIT compilation. Defaults to `[]`
+
+    * `:preallocate_params` - when `true`, explicitly allocates params
+      on the device configured by `:defn_options`. You may want to set
+      this option when using partitioned serving, to allocate params
+      on each of the devices. When using this option, you should first
+      load the parameters into the host. This can be done by passing
+      `backend: {EXLA.Backend, client: :host}` to `load_model/1` and friends.
+      Defaults to `false`
+
+  ## Examples
+
+      repository_id = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+
+      {:ok, talker} = Bumblebee.load_model({:hf, repository_id})
+      {:ok, code_predictor} = Bumblebee.load_model({:hf, repository_id}, architecture: :code_predictor)
+      {:ok, decoder} = Bumblebee.load_model({:hf, repository_id, subdir: "speech_tokenizer"})
+      {:ok, generation_config} = Bumblebee.load_generation_config({:hf, repository_id})
+
+      # The repository has no tokenizer.json, and Qwen3's gives the same tokens
+      {:ok, tokenizer} = Bumblebee.load_tokenizer({:hf, "Qwen/Qwen3-0.6B"})
+
+      serving =
+        Bumblebee.Audio.text_to_speech_qwen3_tts(
+          talker,
+          code_predictor,
+          decoder,
+          tokenizer,
+          generation_config,
+          defn_options: [compiler: EXLA]
+        )
+
+      Nx.Serving.run(serving, %{
+        text: "It is a truth universally acknowledged.",
+        instruct: "A warm, clear British narrator, middle-aged woman, reading a novel aloud.",
+        language: "english"
+      })
+      #=> %{audio: #Nx.Tensor<f32[76800]>, sampling_rate: 24000}
+
+  """
+  @spec text_to_speech_qwen3_tts(
+          Bumblebee.model_info(),
+          Bumblebee.model_info(),
+          Bumblebee.model_info(),
+          Bumblebee.Tokenizer.t(),
+          Bumblebee.Text.GenerationConfig.t(),
+          keyword()
+        ) :: Nx.Serving.t()
+  defdelegate text_to_speech_qwen3_tts(
+                talker,
+                code_predictor,
+                decoder,
+                tokenizer,
+                generation_config,
+                opts \\ []
+              ),
+              to: Bumblebee.Audio.TextToSpeechQwen3TTS
 end

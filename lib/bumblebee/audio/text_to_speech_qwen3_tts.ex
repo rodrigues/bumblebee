@@ -4,6 +4,8 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
   import Nx.Defn
 
   alias Bumblebee.Audio.Qwen3TTS
+  alias Bumblebee.Shared
+  alias Bumblebee.Text
 
   # The talker never predicts the last 1024 codes of its vocabulary, the special ones, except
   # the end of speech
@@ -13,6 +15,145 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
   @min_frames 2
 
   @cache_bucket 256
+
+  def text_to_speech_qwen3_tts(
+        talker,
+        code_predictor,
+        decoder,
+        tokenizer,
+        %Text.GenerationConfig{} = generation_config,
+        opts \\ []
+      )
+      when is_struct(talker.spec, Qwen3TTS) do
+    opts = Keyword.validate!(opts, defn_options: [], preallocate_params: false)
+
+    Shared.validate_architecture!(talker.spec, :for_speech_generation)
+    Shared.validate_architecture!(code_predictor.spec, :code_predictor)
+    Shared.validate_architecture!(decoder.spec, :decoder)
+
+    %{spec: spec} = talker
+    preallocate_params = opts[:preallocate_params]
+    defn_options = opts[:defn_options]
+    tokenizer = Bumblebee.configure(tokenizer, add_special_tokens: false)
+
+    generate_opts = [
+      max_new_tokens: generation_config.max_new_tokens,
+      strategy: strategy_from_config(generation_config)
+    ]
+
+    Nx.Serving.new(
+      fn defn_options ->
+        talker =
+          Map.update!(
+            talker,
+            :params,
+            &Shared.maybe_preallocate(&1, preallocate_params, defn_options)
+          )
+
+        code_predictor =
+          Map.update!(
+            code_predictor,
+            :params,
+            &Shared.maybe_preallocate(&1, preallocate_params, defn_options)
+          )
+
+        decoder_params =
+          Shared.maybe_preallocate(decoder.params, preallocate_params, defn_options)
+
+        generate_fun =
+          build_generate(talker, code_predictor, [defn_options: defn_options] ++ generate_opts)
+
+        {_, decode} = Axon.build(decoder.model)
+        decode = Nx.Defn.jit(decode, defn_options)
+
+        fn batch ->
+          {text_ids, codec_ids, seed} = Nx.Defn.jit_apply(&Function.identity/1, [batch])
+          codes = generate_fun.(text_ids, codec_ids, Nx.to_number(seed[0]))
+
+          case Nx.axis_size(codes, 0) do
+            0 ->
+              Nx.broadcast(0.0, {1, 0})
+
+            _ ->
+              %{waveform: waveform} =
+                decode.(decoder_params, %{"audio_codes" => Nx.new_axis(codes, 0)})
+
+              waveform
+          end
+        end
+      end,
+      defn_options
+    )
+    |> Nx.Serving.client_preprocessing(fn input ->
+      %{text: text, instruct: instruct, language: language, seed: seed} =
+        case validate_input(input, spec) do
+          {:ok, input} -> input
+          {:error, message} -> raise ArgumentError, "invalid input, #{message}"
+        end
+
+      input_ids =
+        token_ids(tokenizer, "<|im_start|>assistant\n#{text}<|im_end|>\n<|im_start|>assistant\n")
+
+      instruct_ids = instruct && token_ids(tokenizer, "<|im_start|>user\n#{instruct}<|im_end|>\n")
+      {text_ids, codec_ids} = prompt(spec, input_ids, instruct_ids, language)
+      seed = Nx.tensor([seed], type: :s64)
+
+      {Nx.Batch.concatenate([{text_ids, codec_ids, seed}]), {}}
+    end)
+    |> Nx.Serving.client_postprocessing(fn {audio, _metadata}, {} ->
+      %{
+        audio: Nx.backend_transfer(audio[0], Nx.BinaryBackend),
+        sampling_rate: decoder.spec.sample_rate
+      }
+    end)
+  end
+
+  defp validate_input(text, spec) when is_binary(text), do: validate_input(%{text: text}, spec)
+
+  defp validate_input(%{text: text} = input, spec) when is_binary(text) do
+    language = input[:language]
+    languages = Map.keys(spec.codec_language_ids)
+
+    if language == nil or language in languages do
+      {:ok,
+       %{
+         text: text,
+         instruct: input[:instruct],
+         language: language,
+         seed: input[:seed] || :erlang.system_time()
+       }}
+    else
+      expected = inspect(languages)
+      got = inspect(language)
+      {:error, "expected :language to be nil or one of #{expected}, got: #{got}"}
+    end
+  end
+
+  defp validate_input(input, _spec) do
+    got = inspect(input)
+    {:error, "expected a string or a map with :text, got: #{got}"}
+  end
+
+  defp token_ids(tokenizer, text) do
+    Bumblebee.apply_tokenizer(tokenizer, text)["input_ids"] |> Nx.to_flat_list()
+  end
+
+  defp strategy_from_config(generation_config) do
+    case generation_config.strategy do
+      %{type: :greedy_search} ->
+        :greedy
+
+      %{type: :multinomial_sampling, top_k: top_k} = strategy
+      when not is_map_key(strategy, :top_p) ->
+        {:sampling, top_k: top_k, temperature: generation_config.temperature || 1.0}
+
+      strategy ->
+        got = inspect(strategy)
+
+        raise ArgumentError,
+              "expected the generation strategy to be :greedy_search, or :multinomial_sampling with :top_k and without :top_p, got: #{got}"
+    end
+  end
 
   @doc """
   Builds the talker's prompt for speaking a text in a designed voice.
@@ -81,6 +222,29 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
 
   ## Options
 
+  The options of `build_generate/3`, except `:defn_options`, and:
+
+    * `:seed` - the random seed for sampling. Defaults to `0`
+
+    * `:compiler` - the compiler for the models, such as `EXLA`
+
+  """
+  def generate(talker, code_predictor, text_ids, codec_ids, opts \\ []) do
+    {seed, opts} = Keyword.pop(opts, :seed, 0)
+    {compiler, opts} = Keyword.pop(opts, :compiler)
+    defn_options = if compiler, do: [compiler: compiler], else: []
+    generate_fun = build_generate(talker, code_predictor, [defn_options: defn_options] ++ opts)
+    generate_fun.(text_ids, codec_ids, seed)
+  end
+
+  @doc """
+  Builds a function that generates frames of audio codes from a prompt
+  built by `prompt/4` and a random seed, as `generate/5` does.
+
+  The models are compiled once, when the function is built.
+
+  ## Options
+
     * `:max_new_tokens` - the maximum number of frames. Defaults to `2048`
 
     * `:repetition_penalty` - the penalty on first codes already
@@ -93,24 +257,21 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
     * `:code_predictor_strategy` - the same, for the other codes.
       Defaults to the value of `:strategy`
 
-    * `:seed` - the random seed for sampling. Defaults to `0`
-
     * `:on_frame` - a function called with the number of frames
       generated so far, after each frame, such as to show progress
 
-    * `:compiler` - the compiler for the models, such as `EXLA`
+    * `:defn_options` - the options for JIT compilation. Defaults to `[]`
 
   """
-  def generate(talker, code_predictor, text_ids, codec_ids, opts \\ []) do
+  def build_generate(talker, code_predictor, opts \\ []) do
     opts =
       Keyword.validate!(opts, [
-        :compiler,
         :code_predictor_strategy,
         :on_frame,
         max_new_tokens: 2048,
         repetition_penalty: 1.05,
         strategy: {:sampling, top_k: 50, temperature: 0.9},
-        seed: 0
+        defn_options: []
       ])
 
     %{model: talker_model, params: talker_params, spec: spec} = talker
@@ -129,55 +290,57 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
       eos_token_id: spec.codec_eos_token_id
     ]
 
-    jit_opts = if opts[:compiler], do: [compiler: opts[:compiler]], else: []
-    talker_step = Nx.Defn.jit(talker_predict, jit_opts)
-    frame_step = Nx.Defn.jit(&frame_step(&1, &2, &3, &4, &5, &6, step_opts), jit_opts)
-
+    defn_options = opts[:defn_options]
+    talker_step = Nx.Defn.jit(talker_predict, defn_options)
+    frame_step = Nx.Defn.jit(&frame_step(&1, &2, &3, &4, &5, &6, step_opts), defn_options)
     max_new_tokens = opts[:max_new_tokens]
-    {_, prompt_length} = Nx.shape(text_ids)
-    # Rounded up, so prompts of different lengths share the compiled one-position step
-    cache_length = round_up(prompt_length + max_new_tokens, @cache_bucket)
 
-    inputs = %{
-      "text_ids" => text_ids,
-      "codec_ids" => codec_ids,
-      "attention_mask" => Nx.broadcast(1, text_ids),
-      "position_ids" => Nx.iota({1, prompt_length}, axis: 1),
-      "cache" => Qwen3TTS.init_cache(spec, 1, cache_length, %{})
-    }
+    fn text_ids, codec_ids, seed ->
+      {_, prompt_length} = Nx.shape(text_ids)
+      # Rounded up, so prompts of different lengths share the compiled one-position step
+      cache_length = round_up(prompt_length + max_new_tokens, @cache_bucket)
 
-    state = %{
-      inputs: inputs,
-      seen: Nx.broadcast(Nx.tensor(0, type: :u8), {spec.vocab_size}),
-      key: Nx.Random.key(opts[:seed]),
-      frames: []
-    }
+      inputs = %{
+        "text_ids" => text_ids,
+        "codec_ids" => codec_ids,
+        "attention_mask" => Nx.broadcast(1, text_ids),
+        "position_ids" => Nx.iota({1, prompt_length}, axis: 1),
+        "cache" => Qwen3TTS.init_cache(spec, 1, cache_length, %{})
+      }
 
-    state =
-      Enum.reduce_while(1..max_new_tokens//1, state, fn index, state ->
-        allow_eos = Nx.tensor(if(index > @min_frames, do: 1, else: 0), type: :u8)
+      state = %{
+        inputs: inputs,
+        seen: Nx.broadcast(Nx.tensor(0, type: :u8), {spec.vocab_size}),
+        key: Nx.Random.key(seed),
+        frames: []
+      }
 
-        outputs = talker_step.(talker_params, state.inputs)
+      state =
+        Enum.reduce_while(1..max_new_tokens//1, state, fn index, state ->
+          allow_eos = Nx.tensor(if(index > @min_frames, do: 1, else: 0), type: :u8)
 
-        {_, length, _} = Nx.shape(outputs.logits)
-        logits = outputs.logits[[0, length - 1]]
-        hidden_state = outputs.hidden_state[[.., length - 1]]
+          outputs = talker_step.(talker_params, state.inputs)
 
-        {first, frame, seen, key} =
-          frame_step.(predictor_params, logits, hidden_state, state.seen, state.key, allow_eos)
+          {_, length, _} = Nx.shape(outputs.logits)
+          logits = outputs.logits[[0, length - 1]]
+          hidden_state = outputs.hidden_state[[.., length - 1]]
 
-        if Nx.to_number(first) == spec.codec_eos_token_id do
-          {:halt, state}
-        else
-          inputs = next_inputs(state.inputs, frame, outputs.cache, spec)
-          if opts[:on_frame], do: opts[:on_frame].(index)
-          {:cont, %{inputs: inputs, seen: seen, key: key, frames: [frame | state.frames]}}
-        end
-      end)
+          {first, frame, seen, key} =
+            frame_step.(predictor_params, logits, hidden_state, state.seen, state.key, allow_eos)
 
-    case state.frames do
-      [] -> Nx.broadcast(0, {0, spec.num_code_groups})
-      frames -> frames |> Enum.reverse() |> Nx.stack()
+          if Nx.to_number(first) == spec.codec_eos_token_id do
+            {:halt, state}
+          else
+            inputs = next_inputs(state.inputs, frame, outputs.cache, spec)
+            if opts[:on_frame], do: opts[:on_frame].(index)
+            {:cont, %{inputs: inputs, seen: seen, key: key, frames: [frame | state.frames]}}
+          end
+        end)
+
+      case state.frames do
+        [] -> Nx.broadcast(0, {0, spec.num_code_groups})
+        frames -> frames |> Enum.reverse() |> Nx.stack()
+      end
     end
   end
 
