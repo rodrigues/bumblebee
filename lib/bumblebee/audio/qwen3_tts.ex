@@ -94,6 +94,13 @@ defmodule Bumblebee.Audio.Qwen3TTS do
         default: 1_000_000,
         doc: "base for computing rotary embedding frequency in the code predictor"
       ],
+      code_predictor_rotary_embedding_scaling_strategy: [
+        default: nil,
+        doc: """
+        scaling configuration for rotary embedding in the code predictor, with the same values
+        as `:rotary_embedding_scaling_strategy`
+        """
+      ],
       codec_pad_token_id: [default: 2148, doc: "the code padding the codec stream"],
       codec_bos_token_id: [default: 2149, doc: "the code that starts the speech"],
       codec_eos_token_id: [default: 2150, doc: "the code that ends the speech"],
@@ -108,7 +115,7 @@ defmodule Bumblebee.Audio.Qwen3TTS do
       tts_pad_token_id: [default: 151_671, doc: "the text token padding the text stream"],
       tts_bos_token_id: [default: 151_672, doc: "the text token that starts the text"],
       tts_eos_token_id: [default: 151_673, doc: "the text token that ends the text"]
-    ]
+    ] ++ Shared.common_options([:rotary_embedding_scaling_strategy])
 
   @moduledoc """
   Qwen3-TTS, which speaks text as frames of audio codes.
@@ -278,11 +285,12 @@ defmodule Bumblebee.Audio.Qwen3TTS do
     codec_ids = Axon.input("codec_ids", shape: {nil, nil})
 
     embeddings =
-      Axon.layer(
-        fn hidden_state, codec_embeddings, _opts ->
-          Nx.concatenate([Nx.new_axis(hidden_state, 1), codec_embeddings], axis: 1)
-        end,
-        [talker_hidden_state, frame_embedding(codec_ids, spec, name: "embedder.codec_embedding")]
+      Axon.concatenate(
+        [
+          Axon.nx(talker_hidden_state, &Nx.new_axis(&1, 1)),
+          frame_embedding(codec_ids, spec, name: "embedder.codec_embedding")
+        ],
+        axis: 1
       )
 
     embeddings =
@@ -320,6 +328,7 @@ defmodule Bumblebee.Audio.Qwen3TTS do
       num_attention_heads: spec.num_attention_heads,
       num_key_value_heads: spec.num_key_value_heads,
       rotary_embedding_base: spec.rotary_embedding_base,
+      rotary_embedding_scaling_strategy: spec.rotary_embedding_scaling_strategy,
       max_positions: spec.max_positions,
       activation: spec.activation,
       layer_norm_epsilon: spec.layer_norm_epsilon
@@ -335,6 +344,7 @@ defmodule Bumblebee.Audio.Qwen3TTS do
       num_attention_heads: spec.code_predictor_num_attention_heads,
       num_key_value_heads: spec.code_predictor_num_key_value_heads,
       rotary_embedding_base: spec.code_predictor_rotary_embedding_base,
+      rotary_embedding_scaling_strategy: spec.code_predictor_rotary_embedding_scaling_strategy,
       max_positions: spec.num_code_groups,
       activation: spec.activation,
       layer_norm_epsilon: spec.layer_norm_epsilon
@@ -481,7 +491,8 @@ defmodule Bumblebee.Audio.Qwen3TTS do
             rotary_embedding: [
               position_ids: position_ids,
               max_positions: dims.max_positions,
-              base: dims.rotary_embedding_base
+              base: dims.rotary_embedding_base,
+              scaling_strategy: dims.rotary_embedding_scaling_strategy
             ],
             query_use_bias: false,
             key_use_bias: false,
@@ -533,7 +544,6 @@ defmodule Bumblebee.Audio.Qwen3TTS do
           num_attention_heads: {"num_attention_heads", number()},
           num_key_value_heads: {"num_key_value_heads", number()},
           activation: {"hidden_act", activation()},
-          rotary_embedding_base: {"rope_theta", number()},
           layer_norm_epsilon: {"rms_norm_eps", number()},
           num_code_groups: {"num_code_groups", number()},
           codec_pad_token_id: {"codec_pad_id", number()},
@@ -552,9 +562,12 @@ defmodule Bumblebee.Audio.Qwen3TTS do
             code_predictor_attention_head_size: {"head_dim", number()},
             code_predictor_num_blocks: {"num_hidden_layers", number()},
             code_predictor_num_attention_heads: {"num_attention_heads", number()},
-            code_predictor_num_key_value_heads: {"num_key_value_heads", number()},
-            code_predictor_rotary_embedding_base: {"rope_theta", number()}
+            code_predictor_num_key_value_heads: {"num_key_value_heads", number()}
           ) ++
+          Shared.rotary_embedding_options_from_transformers(talker) ++
+          for {key, value} <- Shared.rotary_embedding_options_from_transformers(predictor) do
+            {:"code_predictor_#{key}", value}
+          end ++
           convert!(data,
             tts_pad_token_id: {"tts_pad_token_id", number()},
             tts_bos_token_id: {"tts_bos_token_id", number()},

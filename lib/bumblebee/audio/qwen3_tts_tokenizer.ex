@@ -83,7 +83,7 @@ defmodule Bumblebee.Audio.Qwen3TTSTokenizer do
         default: 24_000,
         doc: "the sampling rate of the output waveform"
       ]
-    ]
+    ] ++ Shared.common_options([:rotary_embedding_scaling_strategy])
 
   @moduledoc """
   The speech tokenizer of Qwen3-TTS at 12.5 frames per second.
@@ -224,7 +224,8 @@ defmodule Bumblebee.Audio.Qwen3TTSTokenizer do
               rotary_embedding: [
                 position_ids: position_ids,
                 max_positions: spec.max_positions,
-                base: spec.rotary_embedding_base
+                base: spec.rotary_embedding_base,
+                scaling_strategy: spec.rotary_embedding_scaling_strategy
               ],
               query_use_bias: false,
               key_use_bias: false,
@@ -394,13 +395,14 @@ defmodule Bumblebee.Audio.Qwen3TTSTokenizer do
           attention_head_size: {"head_dim", number()},
           attention_window_size: {"sliding_window", number()},
           activation: {"hidden_act", activation()},
-          rotary_embedding_base: {"rope_theta", number()},
           max_positions: {"max_position_embeddings", number()},
           layer_norm_epsilon: {"rms_norm_eps", number()},
           upsampling_ratios: {"upsampling_ratios", list(number())},
           upsample_rates: {"upsample_rates", list(number())},
           decoder_dim: {"decoder_dim", number()}
-        ) ++ convert!(data, sample_rate: {"output_sample_rate", number()})
+        ) ++
+          Shared.rotary_embedding_options_from_transformers(decoder) ++
+          convert!(data, sample_rate: {"output_sample_rate", number()})
 
       @for.config(spec, opts)
     end
