@@ -6,6 +6,37 @@ defmodule Bumblebee.Audio.Qwen3TTSTest do
   @moduletag model_test_tags()
 
   @repo {:hf, "bumblebee-testing/tiny-random-Qwen3TTSForConditionalGeneration"}
+  @base_repo {:hf, "bumblebee-testing/tiny-random-Qwen3TTSForConditionalGeneration-base"}
+
+  @input_ids [1, 2, 3, 10, 11, 12, 13, 14, 4, 5, 1, 2, 3]
+  @ref_ids [1, 2, 3, 30, 31, 32, 4, 5]
+
+  # Six frames: the text with the transcript is longer than the recording, so generation adds
+  # the rest of the text to the first frames
+  @short_ref_codes [
+    [27, 7, 1, 25],
+    [9, 24, 13, 29],
+    [15, 20, 20, 16],
+    [13, 9, 5, 22],
+    [10, 19, 0, 5],
+    [17, 30, 3, 23]
+  ]
+
+  # Twelve frames: longer than the text, which the prompt pads
+  @long_ref_codes [
+    [16, 23, 15, 17],
+    [4, 21, 20, 23],
+    [27, 1, 26, 27],
+    [19, 24, 26, 19],
+    [11, 16, 19, 20],
+    [0, 18, 13, 11],
+    [17, 16, 18, 26],
+    [23, 25, 29, 5],
+    [29, 16, 20, 7],
+    [30, 19, 15, 23],
+    [11, 9, 16, 13],
+    [6, 14, 0, 1]
+  ]
 
   test ":for_speech_generation" do
     assert {:ok, %{model: model, params: params, spec: spec}} = Bumblebee.load_model(@repo)
@@ -94,7 +125,7 @@ defmodule Bumblebee.Audio.Qwen3TTSTest do
     input_ids = [1, 2, 3, 10, 11, 12, 13, 14, 4, 5, 1, 2, 3]
     instruct_ids = [1, 6, 3, 20, 21, 22, 4, 3]
 
-    {text_ids, codec_ids} =
+    prompt =
       Bumblebee.Audio.TextToSpeechQwen3TTS.prompt(
         talker.spec,
         input_ids,
@@ -103,7 +134,7 @@ defmodule Bumblebee.Audio.Qwen3TTSTest do
       )
 
     codes =
-      Bumblebee.Audio.TextToSpeechQwen3TTS.generate(talker, code_predictor, text_ids, codec_ids,
+      Bumblebee.Audio.TextToSpeechQwen3TTS.generate(talker, code_predictor, prompt,
         max_new_tokens: 11,
         strategy: :greedy,
         on_frame: &send(self(), {:frame, &1})
@@ -124,5 +155,158 @@ defmodule Bumblebee.Audio.Qwen3TTSTest do
              [17, 4, 12, 22],
              [17, 30, 8, 15]
            ]
+  end
+
+  describe "cloning a voice" do
+    setup do
+      {:ok, talker} = Bumblebee.load_model(@base_repo)
+      {:ok, code_predictor} = Bumblebee.load_model(@base_repo, architecture: :code_predictor)
+      {:ok, speaker_encoder} = Bumblebee.load_model(@base_repo, architecture: :speaker_encoder)
+
+      featurizer = Bumblebee.configure(Bumblebee.Audio.Qwen3TTSFeaturizer)
+      inputs = Bumblebee.apply_featurizer(featurizer, waveform())
+
+      %{speaker_embedding: speaker_embedding} =
+        Axon.predict(speaker_encoder.model, speaker_encoder.params, inputs)
+
+      %{
+        talker: talker,
+        code_predictor: code_predictor,
+        speaker_encoder: speaker_encoder,
+        speaker_embedding: speaker_embedding[0]
+      }
+    end
+
+    test ":speaker_encoder", %{speaker_encoder: speaker_encoder, speaker_embedding: embedding} do
+      assert %Bumblebee.Audio.Qwen3TTS{
+               architecture: :speaker_encoder,
+               speaker_encoder_hidden_sizes: [8, 8, 8, 8, 24],
+               speaker_embedding_size: 32
+             } = speaker_encoder.spec
+
+      assert Nx.shape(embedding) == {32}
+
+      assert_all_close(
+        embedding[0..5],
+        Nx.tensor([-153.3297, -351.5466, -148.9121, 75.5759, 122.7047, 102.2133]),
+        rtol: 1.0e-4,
+        atol: 1.0e-3
+      )
+    end
+
+    test "from the speaker embedding alone", context do
+      prompt =
+        Bumblebee.Audio.TextToSpeechQwen3TTS.clone_prompt(
+          context.talker.spec,
+          @input_ids,
+          "english",
+          context.speaker_embedding
+        )
+
+      assert_prompt_logits(context.talker, prompt, 10, [
+        [-0.1426, 0.3221, -0.9863],
+        [0.5805, 0.2907, -0.4226],
+        [0.4324, -0.0036, -0.3268]
+      ])
+
+      assert generate(context, prompt) == [
+               [6, 26, 16, 31],
+               [7, 29, 27, 13],
+               [31, 10, 13, 4],
+               [28, 30, 13, 26],
+               [14, 2, 16, 4],
+               [6, 2, 16, 31],
+               [14, 6, 17, 10],
+               [31, 26, 16, 4],
+               [31, 10, 13, 4],
+               [28, 15, 18, 9],
+               [31, 10, 23, 12]
+             ]
+    end
+
+    test "fully, from a recording shorter than the text", context do
+      prompt =
+        Bumblebee.Audio.TextToSpeechQwen3TTS.clone_prompt(
+          context.talker.spec,
+          @input_ids,
+          "english",
+          context.speaker_embedding,
+          reference: {@ref_ids, Nx.tensor(@short_ref_codes)}
+        )
+
+      assert_prompt_logits(context.talker, prompt, 16, [
+        [0.4700, 0.4226, -0.2959],
+        [0.5245, 0.1363, 0.0236],
+        [0.3640, -0.2018, -0.8573]
+      ])
+
+      assert generate(context, prompt) == [
+               [14, 2, 16, 4],
+               [31, 10, 13, 4],
+               [28, 30, 13, 26],
+               [14, 2, 16, 4],
+               [31, 2, 16, 4],
+               [31, 26, 16, 31],
+               [6, 1, 16, 31],
+               [14, 6, 17, 10],
+               [31, 26, 16, 4],
+               [31, 10, 13, 4],
+               [28, 30, 13, 26]
+             ]
+    end
+
+    test "fully, from a recording longer than the text", context do
+      prompt =
+        Bumblebee.Audio.TextToSpeechQwen3TTS.clone_prompt(
+          context.talker.spec,
+          @input_ids,
+          "english",
+          context.speaker_embedding,
+          reference: {@ref_ids, Nx.tensor(@long_ref_codes)}
+        )
+
+      assert_prompt_logits(context.talker, prompt, 22, [
+        [0.1472, -0.2318, 0.2146],
+        [0.2891, -0.5880, -0.1892],
+        [0.4612, -0.0879, 0.3357]
+      ])
+
+      assert generate(context, prompt) == [
+               [31, 10, 13, 4],
+               [31, 10, 13, 26],
+               [14, 2, 16, 4],
+               [31, 10, 13, 4],
+               [31, 10, 13, 26],
+               [14, 2, 16, 4],
+               [31, 10, 13, 4],
+               [31, 10, 13, 14],
+               [14, 2, 16, 4],
+               [31, 10, 13, 4],
+               [31, 10, 13, 14]
+             ]
+    end
+  end
+
+  defp assert_prompt_logits(talker, prompt, length, expected) do
+    outputs = Axon.predict(talker.model, talker.params, prompt.inputs)
+    assert {1, ^length, _} = Nx.shape(outputs.logits)
+    assert_all_close(outputs.logits[[0, -3..-1//1, 0..2]], Nx.tensor(expected))
+  end
+
+  defp generate(context, prompt) do
+    context.talker
+    |> Bumblebee.Audio.TextToSpeechQwen3TTS.generate(context.code_predictor, prompt,
+      max_new_tokens: 11,
+      strategy: :greedy
+    )
+    |> Nx.to_list()
+  end
+
+  # 0.3 s at 24 kHz: a rising tone and a quiet high one
+  defp waveform() do
+    t = Nx.divide(Nx.iota({7200}, type: :f32), 24_000)
+    phase = Nx.multiply(Nx.multiply(2 * :math.pi(), Nx.add(200, Nx.multiply(600, t))), t)
+    high = Nx.sin(Nx.multiply(2 * :math.pi() * 3100, t))
+    Nx.add(Nx.multiply(0.5, Nx.sin(phase)), Nx.multiply(0.05, high))
   end
 end
