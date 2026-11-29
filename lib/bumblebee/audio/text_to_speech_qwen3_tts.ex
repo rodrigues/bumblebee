@@ -93,8 +93,9 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
       batch =
         Nx.with_default_backend(Nx.BinaryBackend, fn ->
           prompts = Enum.map(inputs, &input_prompt(&1, spec, tokenizer))
-          lengths = Enum.map(prompts, fn {text_ids, _} -> Nx.axis_size(text_ids, 1) end)
+          lengths = Enum.map(prompts, &Nx.axis_size(&1.inputs["text_ids"], 1))
           padded_length = padded_length(Enum.max(lengths), sequence_length)
+          seeds = Enum.map(inputs, & &1.seed)
 
           batch_key =
             if sequence_length do
@@ -103,8 +104,7 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
               :default
             end
 
-          inputs
-          |> Enum.zip_with(prompts, &padded_inputs(&2, &1.seed, padded_length))
+          [batch_inputs(prompts, seeds, padded_length)]
           |> Nx.Batch.concatenate()
           |> Nx.Batch.key(batch_key)
         end)
@@ -184,19 +184,55 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
     end
   end
 
-  defp padded_inputs({text_ids, codec_ids}, seed, padded_length) do
-    padding = padded_length - Nx.axis_size(text_ids, 1)
-    text_ids = Nx.as_type(text_ids, :s64)
+  @doc """
+  Batches prompts built by `prompt/4` or `clone_prompt/5`, with one seed
+  each, into the inputs of the function built by `build_generate/4`.
 
-    %{
-      "text_ids" => Nx.pad(text_ids, 0, [{0, 0, 0}, {padding, 0, 0}]),
-      "codec_ids" =>
-        codec_ids
-        |> Nx.as_type(:s64)
-        |> Nx.pad(-1, [{0, 0, 0}, {padding, 0, 0}, {0, 0, 0}]),
-      "attention_mask" => Nx.pad(Nx.broadcast(1, text_ids), 0, [{0, 0, 0}, {padding, 0, 0}]),
-      "seed" => Nx.tensor([seed], type: :s64)
-    }
+  Each prompt is padded on the left to `padded_length`, which defaults
+  to the longest prompt's length.
+  """
+  def batch_inputs(prompts, seeds, padded_length \\ nil) do
+    lengths = Enum.map(prompts, &Nx.axis_size(&1.inputs["text_ids"], 1))
+    padded_length = padded_length || Enum.max(lengths)
+    trailing_length = prompts |> Enum.map(&length(&1.trailing_text_ids)) |> Enum.max()
+
+    prompts
+    |> Enum.zip(seeds)
+    |> Enum.map(fn {prompt, seed} ->
+      padded_inputs(prompt, seed, padded_length, trailing_length)
+    end)
+    |> Enum.reduce(fn inputs, acc ->
+      Map.merge(acc, inputs, fn _key, left, right -> Nx.concatenate([left, right]) end)
+    end)
+  end
+
+  defp padded_inputs(prompt, seed, padded_length, trailing_length) do
+    %{inputs: inputs, trailing_text_ids: trailing_text_ids} = prompt
+    padding = padded_length - Nx.axis_size(inputs["text_ids"], 1)
+
+    pad = fn tensor, value ->
+      sizes = [{0, 0, 0}, {padding, 0, 0}] ++ List.duplicate({0, 0, 0}, Nx.rank(tensor) - 2)
+      Nx.pad(tensor, value, sizes)
+    end
+
+    padded =
+      Map.new(inputs, fn
+        {"speaker_embedding", tensor} -> {"speaker_embedding", tensor}
+        {"codec_ids", tensor} -> {"codec_ids", tensor |> Nx.as_type(:s64) |> pad.(-1)}
+        {name, tensor} -> {name, tensor |> Nx.as_type(:s64) |> pad.(0)}
+      end)
+      |> Map.put("attention_mask", pad.(Nx.broadcast(1, inputs["text_ids"]), 0))
+      |> Map.put("seed", Nx.tensor([seed], type: :s64))
+
+    # Text that does not fit in the prompt goes to the frames, so it is padded on the right,
+    # with -1 where the text padding token takes over
+    if trailing_length > 0 do
+      missing = List.duplicate(-1, trailing_length - length(trailing_text_ids))
+      trailing = Nx.tensor([trailing_text_ids ++ missing], type: :s64)
+      Map.put(padded, "trailing_text_ids", trailing)
+    else
+      padded
+    end
   end
 
   # Each prompt's frames are decoded on their own, without the frames after its end
@@ -237,6 +273,9 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
 
   The whole text is in the prompt, so generation adds only the text
   padding token to each frame.
+
+  Returns a map with the talker's `:inputs` and the `:trailing_text_ids`
+  that generation adds to the frames, for `batch_inputs/3`.
   """
   def prompt(%Qwen3TTS{} = spec, input_ids, instruct_ids, language) do
     none = none(spec)
@@ -249,11 +288,92 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
     rows =
       instruct_rows ++
         role_rows ++
-        codec_rows(spec, language) ++
+        codec_rows(spec, language, false) ++
         text_rows ++ [{spec.tts_pad_token_id, first(spec, spec.codec_bos_token_id)}]
 
     {text_ids, codec_ids} = Enum.unzip(rows)
-    {Nx.tensor([text_ids]), Nx.tensor([codec_ids])}
+
+    %{
+      inputs: %{"text_ids" => Nx.tensor([text_ids]), "codec_ids" => Nx.tensor([codec_ids])},
+      trailing_text_ids: []
+    }
+  end
+
+  @doc """
+  Builds the talker's prompt for speaking a text in a cloned voice, with
+  a checkpoint that clones voices.
+
+  `input_ids` and `language` are as for `prompt/4`. `speaker_embedding`
+  is the recording's `{hidden_size}` embedding from the speaker encoder.
+
+  As qwen-tts does by default when cloning, the text is not all in the
+  prompt: generation adds one of its tokens to each frame, then the text
+  padding token.
+
+  Returns a map as `prompt/4` does.
+
+  ## Options
+
+    * `:reference` - `{ref_ids, ref_codes}` to clone the voice fully,
+      where `ref_ids` are the tokens of
+      `"<|im_start|>assistant\\n{transcript}<|im_end|>\\n"` for the
+      recording's transcript, and `ref_codes` the recording's
+      `{num_frames, num_code_groups}` codes from the speech tokenizer's
+      encoder. Generation then continues the recording, so its frames
+      are best decoded after the recording's own, cutting that part of
+      the waveform off, as qwen-tts does. Without it, only the speaker
+      embedding carries the voice
+
+  """
+  def clone_prompt(%Qwen3TTS{} = spec, input_ids, language, speaker_embedding, opts \\ []) do
+    opts = Keyword.validate!(opts, [:reference])
+    none = none(spec)
+    {role_rows, text} = split_text(input_ids, none)
+    prefix_rows = role_rows ++ codec_rows(spec, language, true)
+
+    {rows, trailing_text_ids} =
+      case opts[:reference] do
+        nil ->
+          [first_token | rest] = text
+
+          {prefix_rows ++ [{first_token, first(spec, spec.codec_bos_token_id)}],
+           rest ++ [spec.tts_eos_token_id]}
+
+        {ref_ids, ref_codes} ->
+          ref_text = ref_ids |> Enum.drop(3) |> Enum.drop(-2)
+          {icl_rows, trailing} = icl_rows(spec, ref_text ++ text, Nx.to_list(ref_codes))
+          {prefix_rows ++ icl_rows, trailing}
+      end
+
+    {text_ids, codec_ids} = Enum.unzip(rows)
+    speaker_position = length(role_rows) + length(codec_prefix(spec, language))
+    speaker_mask = Enum.map(0..(length(rows) - 1), &if(&1 == speaker_position, do: 1, else: 0))
+
+    %{
+      inputs: %{
+        "text_ids" => Nx.tensor([text_ids]),
+        "codec_ids" => Nx.tensor([codec_ids]),
+        "speaker_embedding" => Nx.new_axis(speaker_embedding, 0),
+        "speaker_mask" => Nx.tensor([speaker_mask])
+      },
+      trailing_text_ids: trailing_text_ids
+    }
+  end
+
+  # The text and the end of text beside the start of speech and the recording's frames; the
+  # longer of the two is cut to the other's length, and the text left goes to generation
+  defp icl_rows(spec, text, ref_codes) do
+    text = text ++ [spec.tts_eos_token_id]
+    codes = [first(spec, spec.codec_bos_token_id) | ref_codes]
+    {text_length, codes_length} = {length(text), length(codes)}
+
+    if text_length > codes_length do
+      {in_prompt, trailing} = Enum.split(text, codes_length)
+      {Enum.zip(in_prompt, codes), trailing}
+    else
+      padded = text ++ List.duplicate(spec.tts_pad_token_id, codes_length - text_length)
+      {Enum.zip(padded, codes), []}
+    end
   end
 
   defp none(spec), do: List.duplicate(-1, spec.num_code_groups)
@@ -279,9 +399,11 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
     ]
   end
 
-  # The language beside text padding, then the start of text beside codec padding
-  defp codec_rows(spec, language) do
-    codes = Enum.map(codec_prefix(spec, language), &first(spec, &1))
+  # The language, then the speaker's place when cloning, beside text padding, then the start of
+  # text beside codec padding
+  defp codec_rows(spec, language, speaker?) do
+    prefix = codec_prefix(spec, language)
+    codes = Enum.map(prefix, &first(spec, &1)) ++ if(speaker?, do: [none(spec)], else: [])
     pads = List.duplicate(spec.tts_pad_token_id, length(codes))
 
     Enum.zip(pads, codes) ++ [{spec.tts_bos_token_id, first(spec, spec.codec_pad_token_id)}]
@@ -292,9 +414,7 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
   as `Bumblebee.Text.Generation.build_generate/4` does for tokens.
 
   The function takes `%{talker: params, code_predictor: params}` and
-  a map of inputs: `"text_ids"`, `"codec_ids"` and `"attention_mask"`
-  of prompts built by `prompt/4`, padded on the left, and `"seed"`,
-  with one value for each prompt. It returns `%{codes: codes, length:
+  the inputs built by `batch_inputs/3`. It returns `%{codes: codes, length:
   length}`, where `codes` is `{batch_size, max_new_tokens,
   num_code_groups}` and `length` is the number of frames of each
   prompt, without the end of speech.
@@ -379,8 +499,9 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
     max_new_tokens = opts[:max_new_tokens]
 
     {seed, inputs} = pop_seed(inputs)
+    {trailing_text_ids, inputs} = pop_trailing_text_ids(inputs)
     inputs = prepare_inputs(inputs, opts[:spec], max_new_tokens)
-    state = init_state(inputs, seed, talker_init, predictor_init, opts)
+    state = init_state(inputs, seed, trailing_text_ids, talker_init, predictor_init, opts)
 
     # The loop works with inputs of length 1, so the prompt goes outside
     {state, inputs} =
@@ -418,6 +539,13 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
 
   deftransformp pop_seed(inputs), do: Map.pop!(inputs, "seed")
 
+  deftransformp pop_trailing_text_ids(inputs) do
+    {batch_size, _} = Nx.shape(inputs["text_ids"])
+    none = Nx.broadcast(Nx.tensor(-1, type: :s64), {batch_size, 1})
+    {trailing_text_ids, inputs} = Map.pop(inputs, "trailing_text_ids")
+    {trailing_text_ids || none, inputs}
+  end
+
   deftransformp prepare_inputs(inputs, spec, max_new_tokens) do
     attention_mask = inputs["attention_mask"]
     {batch_size, length} = Nx.shape(attention_mask)
@@ -432,7 +560,7 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
     |> Map.put("cache", Qwen3TTS.init_cache(spec, batch_size, length + max_new_tokens, %{}))
   end
 
-  defnp init_state(inputs, seed, talker_init, predictor_init, opts \\ []) do
+  defnp init_state(inputs, seed, trailing_text_ids, talker_init, predictor_init, opts \\ []) do
     spec = opts[:spec]
     max_new_tokens = opts[:max_new_tokens]
     text_ids = inputs["text_ids"]
@@ -450,6 +578,7 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
       finished?: Nx.all(text_ids == 0, axes: [1]),
       num_frames: Nx.broadcast(Nx.tensor(0, type: :s64), {batch_size}),
       key: seed |> Nx.vectorize(:batch) |> Nx.Random.key(),
+      trailing_text_ids: trailing_text_ids,
       talker_states: talker_init.(context(sequences, 0, 0)),
       predictor_states: predictor_init.(context(frame, 1, 1)),
       # The ignored value that the hook is attached to
@@ -534,7 +663,10 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
     position_length = Nx.axis_size(position_ids, 1)
 
     inputs = %{
-      "text_ids" => Nx.as_type(Nx.broadcast(spec.tts_pad_token_id, {batch_size, 1}), :s64),
+      "text_ids" =>
+        next_text_ids(state.trailing_text_ids, state.length - 1,
+          pad_token_id: spec.tts_pad_token_id
+        ),
       "codec_ids" => Nx.new_axis(frame, 1),
       "attention_mask" => Nx.broadcast(1, {batch_size, 1}),
       "position_ids" => position_ids[[.., (position_length - 1)..-1//1]] + 1,
@@ -542,6 +674,17 @@ defmodule Bumblebee.Audio.TextToSpeechQwen3TTS do
     }
 
     {state, inputs}
+  end
+
+  # The next token of the text that did not fit in the prompt, or the text padding token
+  defnp next_text_ids(trailing_text_ids, index, opts \\ []) do
+    trailing_length = Nx.axis_size(trailing_text_ids, 1)
+
+    text_ids =
+      Nx.slice_along_axis(trailing_text_ids, Nx.min(index, trailing_length - 1), 1, axis: 1)
+
+    text_ids = Nx.select(index < trailing_length, text_ids, -1)
+    Nx.select(text_ids < 0, opts[:pad_token_id], text_ids)
   end
 
   defnp process_logits(process_fun, logits, context, states) do

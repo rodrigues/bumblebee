@@ -112,6 +112,44 @@ defmodule Bumblebee.Audio.Qwen3TTS do
         default: %{},
         doc: "a map from a language name, such as `\"portuguese\"`, to its code"
       ],
+      speaker_encoder_mel_bins: [
+        default: 128,
+        doc: "the number of mel bands the speaker encoder reads in each frame"
+      ],
+      speaker_encoder_hidden_sizes: [
+        default: [512, 512, 512, 512, 1536],
+        doc: """
+        the channels of the speaker encoder's blocks: the first convolution, each
+        squeeze-and-excitation block, then the convolution that aggregates them
+        """
+      ],
+      speaker_encoder_kernel_sizes: [
+        default: [5, 3, 3, 3, 1],
+        doc: "the kernel size of each block of the speaker encoder"
+      ],
+      speaker_encoder_dilations: [
+        default: [1, 2, 3, 4, 1],
+        doc: "the dilation of each block of the speaker encoder"
+      ],
+      speaker_encoder_attention_size: [
+        default: 128,
+        doc: "the dimensionality of the attention in the speaker encoder's pooling"
+      ],
+      speaker_encoder_res2net_scale: [
+        default: 8,
+        doc: "the number of channel groups in each Res2Net block of the speaker encoder"
+      ],
+      speaker_encoder_squeeze_excitation_size: [
+        default: 128,
+        doc: "the dimensionality of the squeeze-and-excitation bottleneck"
+      ],
+      speaker_embedding_size: [
+        default: 1024,
+        doc: """
+        the dimensionality of the speaker embedding, which is the talker's hidden size
+        in checkpoints that clone voices
+        """
+      ],
       tts_pad_token_id: [default: 151_671, doc: "the text token padding the text stream"],
       tts_bos_token_id: [default: 151_672, doc: "the text token that starts the text"],
       tts_eos_token_id: [default: 151_673, doc: "the text token that ends the text"]
@@ -133,6 +171,10 @@ defmodule Bumblebee.Audio.Qwen3TTS do
     * `:code_predictor` - the code predictor, with one head for each
       codebook after the first
 
+    * `:speaker_encoder` - the speaker encoder of checkpoints that clone
+      voices, which turns a recording's mel spectrogram, from
+      `Bumblebee.Audio.Qwen3TTSFeaturizer`, into a speaker embedding
+
   ## Inputs
 
   ### `:for_speech_generation`
@@ -147,6 +189,17 @@ defmodule Bumblebee.Audio.Qwen3TTS do
       The codes added to each position, one for each codebook, or -1
       where a codebook adds none. The prompt adds only special codes
       to the first codebook; each generated frame adds all its codes.
+
+    * `"speaker_embedding"` - `{batch_size, hidden_size}`
+
+      A speaker embedding from the `:speaker_encoder`, for cloning a
+      voice. Optional.
+
+    * `"speaker_mask"` - `{batch_size, sequence_length}`
+
+      1 at the positions where the speaker embedding is added, which is
+      where the prompt names the speaker. Required with
+      `"speaker_embedding"`.
 
     * `"attention_mask"` - `{batch_size, sequence_length}`
 
@@ -173,13 +226,20 @@ defmodule Bumblebee.Audio.Qwen3TTS do
       The codes of the frame so far, from the first codebook, with
       `length` at most `num_code_groups - 1`.
 
+  ### `:speaker_encoder`
+
+    * `"input_features"` - `{batch_size, num_frames, speaker_encoder_mel_bins}`
+
+      The log mel spectrogram of a recording.
+
   ## Outputs
 
   The talker returns `"logits"` for the first code of the next frame
   and its last `"hidden_state"`, which the code predictor reads. The
   code predictor returns `"logits"` of shape `{batch_size, length,
   code_predictor_vocab_size}`, where the logits at index `i` predict
-  the code of codebook `i + 1`.
+  the code of codebook `i + 1`. The speaker encoder returns
+  `"speaker_embedding"` of shape `{batch_size, speaker_embedding_size}`.
 
   ## Configuration
 
@@ -197,7 +257,7 @@ defmodule Bumblebee.Audio.Qwen3TTS do
   alias Bumblebee.Layers
 
   @impl true
-  def architectures(), do: [:for_speech_generation, :code_predictor]
+  def architectures(), do: [:for_speech_generation, :code_predictor, :speaker_encoder]
 
   @impl true
   def config(spec, opts) do
@@ -219,6 +279,10 @@ defmodule Bumblebee.Audio.Qwen3TTS do
     }
   end
 
+  def input_template(%__MODULE__{architecture: :speaker_encoder} = spec) do
+    %{"input_features" => Nx.template({1, 16, spec.speaker_encoder_mel_bins}, :f32)}
+  end
+
   @impl true
   def init_cache(spec, batch_size, max_length, _inputs) do
     Layers.Decoder.init_cache(batch_size, max_length,
@@ -236,6 +300,8 @@ defmodule Bumblebee.Audio.Qwen3TTS do
       Bumblebee.Utils.Model.inputs_to_map([
         Axon.input("text_ids", shape: {nil, nil}),
         Axon.input("codec_ids", shape: {nil, nil, spec.num_code_groups}),
+        Axon.input("speaker_embedding", optional: true, shape: {nil, spec.hidden_size}),
+        Axon.input("speaker_mask", optional: true, shape: {nil, nil}),
         Axon.input("attention_mask", optional: true, shape: {nil, nil}),
         Axon.input("position_ids", optional: true, shape: {nil, nil}),
         Axon.input("cache", optional: true)
@@ -252,6 +318,21 @@ defmodule Bumblebee.Audio.Qwen3TTS do
       codec_embedding(inputs["codec_ids"], spec, name: "embedder.codec_embedding")
 
     embeddings = Axon.add(text_embeddings, codec_embeddings)
+
+    embeddings =
+      Layers.if_present inputs["speaker_embedding"] do
+        Axon.layer(
+          fn embeddings, speaker_embedding, speaker_mask, _opts ->
+            type = Nx.type(embeddings)
+            mask = speaker_mask |> Nx.new_axis(-1) |> Nx.as_type(type)
+            speaker_embedding = speaker_embedding |> Nx.as_type(type) |> Nx.new_axis(1)
+            Nx.add(embeddings, Nx.multiply(mask, speaker_embedding))
+          end,
+          [embeddings, inputs["speaker_embedding"], inputs["speaker_mask"]]
+        )
+      else
+        embeddings
+      end
 
     position_ids =
       Layers.default inputs["position_ids"] do
@@ -317,6 +398,183 @@ defmodule Bumblebee.Audio.Qwen3TTS do
       )
 
     Layers.output(%{logits: codebook_heads(hidden_state, spec, name: "codebook_heads")})
+  end
+
+  def model(%__MODULE__{architecture: :speaker_encoder} = spec) do
+    input_features =
+      Axon.input("input_features", shape: {nil, nil, spec.speaker_encoder_mel_bins})
+
+    [first_size | sizes] = spec.speaker_encoder_hidden_sizes
+    [first_kernel | kernels] = spec.speaker_encoder_kernel_sizes
+    [first_dilation | dilations] = spec.speaker_encoder_dilations
+    {block_sizes, [aggregate_size]} = Enum.split(sizes, -1)
+    {block_kernels, [aggregate_kernel]} = Enum.split(kernels, -1)
+    {block_dilations, [aggregate_dilation]} = Enum.split(dilations, -1)
+
+    first =
+      time_delay(input_features, first_size, first_kernel, first_dilation,
+        name: "speaker_encoder.blocks.0"
+      )
+
+    {_, outputs} =
+      [block_sizes, block_kernels, block_dilations]
+      |> Enum.zip()
+      |> Enum.with_index(1)
+      |> Enum.reduce({first, []}, fn {{size, kernel, dilation}, index}, {hidden_state, outputs} ->
+        hidden_state =
+          squeeze_excitation_res2net(hidden_state, size, kernel, dilation, spec,
+            name: "speaker_encoder.blocks.#{index}"
+          )
+
+        {hidden_state, [hidden_state | outputs]}
+      end)
+
+    speaker_embedding =
+      outputs
+      |> Enum.reverse()
+      |> Axon.concatenate(axis: -1)
+      |> time_delay(aggregate_size, aggregate_kernel, aggregate_dilation,
+        name: "speaker_encoder.aggregation"
+      )
+      |> attentive_statistics_pooling(spec, name: "speaker_encoder.pooling")
+      |> Axon.dense(spec.speaker_embedding_size, name: "speaker_encoder.output")
+
+    Layers.output(%{speaker_embedding: speaker_embedding})
+  end
+
+  # A convolution padded to keep the length, by reflecting the signal at both ends, then ReLU
+  defp time_delay(hidden_state, units, kernel_size, dilation, opts) do
+    total = (kernel_size - 1) * dilation
+    left = div(total, 2)
+
+    hidden_state
+    |> Axon.nx(&reflect_pad(&1, left, total - left))
+    |> Axon.conv(units,
+      kernel_size: kernel_size,
+      kernel_dilation: dilation,
+      padding: :valid,
+      channels: :last,
+      name: join(opts[:name], "conv")
+    )
+    |> Axon.relu()
+  end
+
+  defp reflect_pad(tensor, 0, 0), do: tensor
+
+  defp reflect_pad(tensor, left, right) do
+    length = Nx.axis_size(tensor, 1)
+    before = tensor |> Nx.slice_along_axis(1, left, axis: 1) |> Nx.reverse(axes: [1])
+
+    after_ =
+      tensor |> Nx.slice_along_axis(length - right - 1, right, axis: 1) |> Nx.reverse(axes: [1])
+
+    Nx.concatenate([before, tensor, after_], axis: 1)
+  end
+
+  defp squeeze_excitation_res2net(hidden_state, units, kernel_size, dilation, spec, opts) do
+    name = opts[:name]
+    shortcut = hidden_state
+
+    hidden_state
+    |> time_delay(units, 1, 1, name: join(name, "tdnn1"))
+    |> res2net(units, kernel_size, dilation, spec, name: join(name, "res2net_block"))
+    |> time_delay(units, 1, 1, name: join(name, "tdnn2"))
+    |> squeeze_excitation(units, spec, name: join(name, "se_block"))
+    |> Axon.add(shortcut)
+  end
+
+  # The channels in groups: the first passes through, and each following one goes through a
+  # convolution after adding the previous group's output
+  defp res2net(hidden_state, units, kernel_size, dilation, spec, opts) do
+    scale = spec.speaker_encoder_res2net_scale
+    group_size = div(units, scale)
+
+    groups =
+      for index <- 0..(scale - 1) do
+        Axon.nx(hidden_state, &Nx.slice_along_axis(&1, index * group_size, group_size, axis: -1))
+      end
+
+    [first | rest] = groups
+
+    {outputs, _} =
+      rest
+      |> Enum.with_index()
+      |> Enum.map_reduce(nil, fn {group, index}, previous ->
+        input = if previous, do: Axon.add(group, previous), else: group
+
+        output =
+          time_delay(input, group_size, kernel_size, dilation,
+            name: join(opts[:name], "blocks.#{index}")
+          )
+
+        {output, output}
+      end)
+
+    Axon.concatenate([first | outputs], axis: -1)
+  end
+
+  defp squeeze_excitation(hidden_state, units, spec, opts) do
+    name = opts[:name]
+
+    scale =
+      hidden_state
+      |> Axon.nx(&Nx.mean(&1, axes: [1], keep_axes: true))
+      |> Axon.conv(spec.speaker_encoder_squeeze_excitation_size,
+        kernel_size: 1,
+        channels: :last,
+        name: join(name, "conv1")
+      )
+      |> Axon.relu()
+      |> Axon.conv(units, kernel_size: 1, channels: :last, name: join(name, "conv2"))
+      |> Axon.sigmoid()
+
+    Axon.multiply(hidden_state, scale)
+  end
+
+  # The mean and standard deviation of each channel over time, weighted by an attention that
+  # sees each frame next to the unweighted mean and standard deviation
+  defp attentive_statistics_pooling(hidden_state, spec, opts) do
+    name = opts[:name]
+    channels = List.last(spec.speaker_encoder_hidden_sizes)
+
+    context =
+      Axon.nx(hidden_state, fn hidden_state ->
+        length = Nx.axis_size(hidden_state, 1)
+        weights = Nx.broadcast(1 / length, {1, length, 1})
+        {mean, std} = weighted_statistics(hidden_state, weights)
+        shape = Nx.shape(hidden_state)
+
+        Nx.concatenate(
+          [
+            hidden_state,
+            Nx.broadcast(Nx.new_axis(mean, 1), shape),
+            Nx.broadcast(Nx.new_axis(std, 1), shape)
+          ],
+          axis: -1
+        )
+      end)
+
+    attention =
+      context
+      |> time_delay(spec.speaker_encoder_attention_size, 1, 1, name: join(name, "tdnn"))
+      |> Axon.tanh()
+      |> Axon.conv(channels, kernel_size: 1, channels: :last, name: join(name, "conv"))
+      |> Axon.nx(&Axon.Activations.softmax(&1, axis: 1))
+
+    Axon.layer(
+      fn hidden_state, attention, _opts ->
+        {mean, std} = weighted_statistics(hidden_state, attention)
+        Nx.concatenate([mean, std], axis: -1)
+      end,
+      [hidden_state, attention]
+    )
+  end
+
+  defp weighted_statistics(hidden_state, weights) do
+    mean = Nx.sum(Nx.multiply(weights, hidden_state), axes: [1])
+    deviation = Nx.subtract(hidden_state, Nx.new_axis(mean, 1))
+    variance = Nx.sum(Nx.multiply(weights, Nx.multiply(deviation, deviation)), axes: [1])
+    {mean, Nx.sqrt(Nx.max(variance, 1.0e-12))}
   end
 
   defp talker(spec) do
@@ -568,6 +826,16 @@ defmodule Bumblebee.Audio.Qwen3TTS do
           for {key, value} <- Shared.rotary_embedding_options_from_transformers(predictor) do
             {:"code_predictor_#{key}", value}
           end ++
+          convert!(Map.get(data, "speaker_encoder_config", %{}),
+            speaker_encoder_mel_bins: {"mel_dim", number()},
+            speaker_encoder_hidden_sizes: {"enc_channels", list(number())},
+            speaker_encoder_kernel_sizes: {"enc_kernel_sizes", list(number())},
+            speaker_encoder_dilations: {"enc_dilations", list(number())},
+            speaker_encoder_attention_size: {"enc_attention_channels", number()},
+            speaker_encoder_res2net_scale: {"enc_res2net_scale", number()},
+            speaker_encoder_squeeze_excitation_size: {"enc_se_channels", number()},
+            speaker_embedding_size: {"enc_dim", number()}
+          ) ++
           convert!(data,
             tts_pad_token_id: {"tts_pad_token_id", number()},
             tts_bos_token_id: {"tts_bos_token_id", number()},
@@ -609,6 +877,36 @@ defmodule Bumblebee.Audio.Qwen3TTS do
       end
 
       case spec.architecture do
+        :speaker_encoder ->
+          num_blocks = length(spec.speaker_encoder_hidden_sizes) - 2
+
+          blocks =
+            for index <- 1..num_blocks//1,
+                {target, source} <- [
+                  {"tdnn1.conv", "tdnn1.conv"},
+                  {"tdnn2.conv", "tdnn2.conv"},
+                  {"se_block.conv1", "se_block.conv1"},
+                  {"se_block.conv2", "se_block.conv2"},
+                  {"res2net_block.blocks.{m}.conv", "res2net_block.blocks.{m}.conv"}
+                ],
+                into: %{} do
+              {"speaker_encoder.blocks.#{index}.#{target}",
+               "speaker_encoder.blocks.#{index}.#{source}"}
+            end
+
+          Map.merge(blocks, %{
+            "speaker_encoder.blocks.0.conv" => "speaker_encoder.blocks.0.conv",
+            "speaker_encoder.aggregation.conv" => "speaker_encoder.mfa.conv",
+            "speaker_encoder.pooling.tdnn.conv" => "speaker_encoder.asp.tdnn.conv",
+            "speaker_encoder.pooling.conv" => "speaker_encoder.asp.conv",
+            "speaker_encoder.output" => %{
+              "kernel" =>
+                {[{"speaker_encoder.fc", "weight"}],
+                 fn [kernel] -> kernel |> Nx.squeeze(axes: [2]) |> Nx.transpose() end},
+              "bias" => {[{"speaker_encoder.fc", "bias"}], fn [bias] -> bias end}
+            }
+          })
+
         :for_speech_generation ->
           Map.merge(blocks.("talker.model"), %{
             "embedder.text_embedding" => "talker.model.text_embedding",
